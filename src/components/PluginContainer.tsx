@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import type { IAppContext, IPlugin } from '@toolbox/sdk';
-import { createAppContext } from '../core/contextFactory';
+import { createAppContext, setContextVisibility } from '../core/contextFactory';
 import { getGrant } from '../core/grants';
 import { installAndLoadPlugin } from '../core/pluginLoader';
 import { ensureStorageReady } from '../core/storageManager';
@@ -10,6 +10,7 @@ interface PluginContainerProps {
   sourceUrl: string;
   styleMode?: 'shadow' | 'legacy';
   preferStoredCode?: boolean;
+  visible?: boolean;
   mode?: 'embedded' | 'fullpage';
   onReady?: (plugin: IPlugin) => void;
 }
@@ -67,6 +68,7 @@ export function PluginContainer({
   sourceUrl,
   styleMode = 'shadow',
   preferStoredCode = false,
+  visible = true,
   mode = 'embedded',
   onReady
 }: PluginContainerProps) {
@@ -78,6 +80,15 @@ export function PluginContainer({
   const [status, setStatus] = useState<'loading' | 'ready' | 'error'>('loading');
   const [errorMessage, setErrorMessage] = useState('');
   const [notice, setNotice] = useState('');
+  const visibleRef = useRef(visible);
+
+  useEffect(() => {
+    visibleRef.current = visible;
+    const context = activeContextRef.current;
+    if (context) {
+      setContextVisibility(context, visible);
+    }
+  }, [visible]);
 
   useEffect(() => {
     onReadyRef.current = onReady;
@@ -151,6 +162,7 @@ export function PluginContainer({
 
         const context = createAppContext(pluginId, grant);
         activeContextRef.current = context;
+        setContextVisibility(context, visibleRef.current);
         const mountResult = plugin.mount(mountPoint, context);
 
         activePluginRef.current = plugin;

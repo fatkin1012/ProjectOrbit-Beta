@@ -20,6 +20,13 @@ import {
   type PluginGrant
 } from './core/grants';
 import {
+  MAX_MOUNTED_TABS,
+  addTab,
+  normalizeOpenTabs,
+  pruneTabs,
+  removeTab
+} from './core/tabManager';
+import {
   installAndLoadPlugin,
   normalizePluginSourceUrl,
   pluginCodeCacheKey
@@ -62,6 +69,7 @@ type UrlConversionMode = 'none' | 'raw' | 'jsdelivr';
 
 const INSTALLED_PLUGINS_STORAGE_KEY = 'orbit-hub.installed-plugins';
 const URL_CONVERSION_MODE_STORAGE_KEY = 'orbit-hub.url-conversion-mode';
+const OPEN_TABS_STORAGE_KEY = 'orbit-hub.open-tabs';
 
 const URL_CONVERSION_OPTIONS: Array<{ value: UrlConversionMode; label: string }> = [
   { value: 'none', label: 'Keep input URL as-is' },
@@ -286,6 +294,10 @@ function convertPluginUrlByMode(inputUrl: string, mode: UrlConversionMode): stri
 
 export default function App() {
   const [activePane, setActivePane] = useState<HubPane>('workspace');
+  const [openTabs, setOpenTabs] = useState<string[]>(() =>
+    normalizeOpenTabs(localStorage.getItem(OPEN_TABS_STORAGE_KEY))
+  );
+  const [attentionPluginId, setAttentionPluginId] = useState<string | null>(null);
   const [sourceUrl, setSourceUrl] = useState(DEFAULT_PLUGIN_URL);
   const [urlConversionMode, setUrlConversionMode] = useState<UrlConversionMode>(() =>
     loadUrlConversionModeFromLocalStorage()
@@ -402,6 +414,40 @@ export default function App() {
   useEffect(() => {
     localStorage.setItem(URL_CONVERSION_MODE_STORAGE_KEY, urlConversionMode);
   }, [urlConversionMode]);
+
+  useEffect(() => {
+    localStorage.setItem(OPEN_TABS_STORAGE_KEY, JSON.stringify(openTabs));
+  }, [openTabs]);
+
+  useEffect(() => {
+    if (!isInstalledPluginsHydrated) {
+      return;
+    }
+
+    setOpenTabs((previous) => {
+      const pruned = pruneTabs(previous, installedPlugins);
+      return pruned.length === previous.length ? previous : pruned;
+    });
+  }, [isInstalledPluginsHydrated, installedPlugins]);
+
+  useEffect(() => {
+    const onAttention = (event: Event) => {
+      const detail = (event as CustomEvent<{ pluginId?: string }>).detail;
+      if (!detail?.pluginId) {
+        return;
+      }
+
+      setAttentionPluginId(detail.pluginId);
+      window.setTimeout(() => {
+        setAttentionPluginId((current) => (current === detail.pluginId ? null : current));
+      }, 4000);
+    };
+
+    window.addEventListener('orbit:attention', onAttention);
+    return () => {
+      window.removeEventListener('orbit:attention', onAttention);
+    };
+  }, []);
 
   useEffect(() => {
     if (!isInstalledPluginsHydrated) {
@@ -649,7 +695,35 @@ export default function App() {
       commitEditingPluginName(editingPluginId);
     }
 
+    if (!openTabs.includes(targetPluginId)) {
+      const { tabs, evictedId } = addTab(
+        openTabs,
+        targetPluginId,
+        installedPlugins,
+        MAX_MOUNTED_TABS
+      );
+
+      if (evictedId) {
+        const evictedName = installedPlugins.find((plugin) => plugin.id === evictedId)?.name ?? evictedId;
+        setProbeMessage(
+          `同時最多掛載 ${MAX_MOUNTED_TABS} 個插件，已關閉最久未用的「${evictedName}」以騰出位置。`
+        );
+      }
+
+      setOpenTabs(tabs);
+    }
+
     setActivePane(pluginPaneId(targetPluginId));
+  }
+
+  function closePluginTab(targetPluginId: string): void {
+    const nextTabs = removeTab(openTabs, targetPluginId);
+    setOpenTabs(nextTabs);
+
+    if (toPluginIdFromPane(activePane) === targetPluginId) {
+      const fallback = nextTabs[nextTabs.length - 1];
+      setActivePane(fallback ? pluginPaneId(fallback) : 'workspace');
+    }
   }
 
   async function removeInstalledPlugin(targetPluginId: string): Promise<void> {
@@ -671,6 +745,7 @@ export default function App() {
     }
 
     setInstalledPlugins((previous) => previous.filter((plugin) => plugin.id !== targetPluginId));
+    setOpenTabs((previous) => removeTab(previous, targetPluginId));
 
     if (toPluginIdFromPane(activePane) === targetPluginId) {
       setActivePane('workspace');
@@ -1266,72 +1341,117 @@ export default function App() {
         </>
       )}
 
-      {installedPlugins.map((plugin) => {
-        const paneId = pluginPaneId(plugin.id);
-        const isActive = activePane === paneId;
+      {isPluginPaneActive && (
+        <section className="plugin-workspace">
+          <nav className="plugin-tabbar" aria-label="Open plugins">
+            {openTabs.map((tabId) => {
+              const tabPlugin = installedPlugins.find((plugin) => plugin.id === tabId);
+              if (!tabPlugin) {
+                return null;
+              }
 
-        if (!isActive) {
-          return null;
-        }
+              const isActive = activePane === pluginPaneId(tabId);
+              const hasAttention = attentionPluginId === tabId;
 
-        return (
-          <ErrorBoundary key={`persisted-pane-${plugin.id}`}>
-            <section
-              className={`plugin-page ${isActive ? '' : 'pane-hidden'}`}
-              role="tabpanel"
-              id={`pane-${paneId}`}
-              aria-labelledby={`tab-${paneId}`}
-              aria-hidden={!isActive}
-            >
-              {createPortal(
-                <button
-                  type="button"
-                  className="host-btn plugin-back-btn"
-                  onClick={() => setActivePane('workspace')}
-                  aria-label="Back to hub"
-                  title="Back to hub"
+              return (
+                <div
+                  key={`tab-${tabId}`}
+                  className={`plugin-tab ${isActive ? 'is-active' : ''} ${hasAttention ? 'has-attention' : ''}`}
                 >
-                  <svg
-                    className="plugin-back-icon"
-                    viewBox="0 0 24 24"
-                    aria-hidden="true"
-                    focusable="false"
+                  <button
+                    type="button"
+                    className="plugin-tab-activate"
+                    onClick={() => setActivePane(pluginPaneId(tabId))}
+                    aria-current={isActive ? 'page' : undefined}
                   >
-                    <path
-                      d="M3 11.5L12 4l9 7.5"
-                      fill="none"
-                      stroke="currentColor"
-                      strokeWidth="2"
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
+                    {hasAttention && <span className="plugin-tab-dot" aria-hidden="true" />}
+                    {tabPlugin.name}
+                  </button>
+                  <button
+                    type="button"
+                    className="plugin-tab-close"
+                    onClick={() => closePluginTab(tabId)}
+                    aria-label={`Close ${tabPlugin.name}`}
+                    title={`Close ${tabPlugin.name}`}
+                  >
+                    ×
+                  </button>
+                </div>
+              );
+            })}
+          </nav>
+
+          <div className="plugin-pane-stack">
+            {openTabs.map((tabId) => {
+              const plugin = installedPlugins.find((item) => item.id === tabId);
+              if (!plugin) {
+                return null;
+              }
+
+              const paneId = pluginPaneId(plugin.id);
+              const isActive = activePane === paneId;
+
+              return (
+                <ErrorBoundary key={`persisted-pane-${plugin.id}`}>
+                  <section
+                    className={`plugin-page ${isActive ? '' : 'pane-hidden'}`}
+                    role="tabpanel"
+                    aria-hidden={!isActive}
+                  >
+                    {isActive &&
+                      createPortal(
+                        <button
+                          type="button"
+                          className="host-btn plugin-back-btn"
+                          onClick={() => setActivePane('workspace')}
+                          aria-label="Back to hub"
+                          title="Back to hub"
+                        >
+                          <svg
+                            className="plugin-back-icon"
+                            viewBox="0 0 24 24"
+                            aria-hidden="true"
+                            focusable="false"
+                          >
+                            <path
+                              d="M3 11.5L12 4l9 7.5"
+                              fill="none"
+                              stroke="currentColor"
+                              strokeWidth="2"
+                              strokeLinecap="round"
+                              strokeLinejoin="round"
+                            />
+                            <path
+                              d="M6.5 10.5V20h11V10.5"
+                              fill="none"
+                              stroke="currentColor"
+                              strokeWidth="2"
+                              strokeLinecap="round"
+                              strokeLinejoin="round"
+                            />
+                          </svg>
+                        </button>,
+                        document.body
+                      )}
+                    <PluginContainer
+                      key={`persisted-${plugin.id}-${plugin.url}-${plugin.revision}`}
+                      pluginId={plugin.id}
+                      sourceUrl={plugin.url}
+                      styleMode={plugin.styleMode}
+                      preferStoredCode={storedCodePluginIds.includes(plugin.id)}
+                      visible={isActive}
+                      mode="fullpage"
+                      onReady={(loadedPlugin) =>
+                        upsertInstalledPluginFromRuntime(loadedPlugin, plugin.url)
+                      }
                     />
-                    <path
-                      d="M6.5 10.5V20h11V10.5"
-                      fill="none"
-                      stroke="currentColor"
-                      strokeWidth="2"
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                    />
-                  </svg>
-                </button>,
-                document.body
-              )}
-              <PluginContainer
-                key={`persisted-${plugin.id}-${plugin.url}-${plugin.revision}`}
-                pluginId={plugin.id}
-                sourceUrl={plugin.url}
-                styleMode={plugin.styleMode}
-                preferStoredCode={storedCodePluginIds.includes(plugin.id)}
-                mode="fullpage"
-                onReady={(loadedPlugin) =>
-                  upsertInstalledPluginFromRuntime(loadedPlugin, plugin.url)
-                }
-              />
-            </section>
-          </ErrorBoundary>
-        );
-      })}
+                  </section>
+                </ErrorBoundary>
+              );
+            })}
+          </div>
+        </section>
+      )}
 
       {pendingInstall && (
         <div

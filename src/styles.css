@@ -720,6 +720,101 @@ body.orbit-hub-view #root {
   position: relative;
 }
 
+.plugin-workspace {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  min-height: 100dvh;
+}
+
+.plugin-tabbar {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  padding: 0.35rem 0.5rem;
+  overflow-x: auto;
+  background: var(--color-panel);
+  border-bottom: 1px solid var(--color-border);
+  position: sticky;
+  top: 0;
+  z-index: 50;
+}
+
+.plugin-tab {
+  display: inline-flex;
+  align-items: center;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--color-border);
+  background: var(--color-bg-soft);
+  color: var(--color-text-muted);
+  flex: 0 0 auto;
+}
+
+.plugin-tab.is-active {
+  background: var(--color-action);
+  color: #fff;
+  border-color: var(--color-action);
+}
+
+.plugin-tab.has-attention {
+  border-color: #c2410c;
+}
+
+.plugin-tab-activate {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  border: none;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  font-size: 0.84rem;
+  padding: 0.32rem 0.6rem;
+  white-space: nowrap;
+}
+
+.plugin-tab-close {
+  border: none;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  font-size: 1rem;
+  line-height: 1;
+  padding: 0 0.45rem 0 0.1rem;
+  opacity: 0.7;
+}
+
+.plugin-tab-close:hover {
+  opacity: 1;
+}
+
+.plugin-tab-dot {
+  width: 0.45rem;
+  height: 0.45rem;
+  border-radius: 50%;
+  background: #c2410c;
+  display: inline-block;
+}
+
+.plugin-pane-stack {
+  position: relative;
+  flex: 1;
+  min-height: calc(100dvh - 46px);
+}
+
+.plugin-pane-stack .plugin-page {
+  position: absolute;
+  inset: 0;
+  min-height: 0;
+  overflow: auto;
+}
+
+.plugin-page.pane-hidden {
+  visibility: hidden;
+  pointer-events: none;
+  animation: none;
+}
+
 .plugin-back-btn {
   position: fixed !important;
   right: max(0.9rem, env(safe-area-inset-right, 0px)) !important;
