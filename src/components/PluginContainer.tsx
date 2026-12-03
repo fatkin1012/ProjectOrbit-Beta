@@ -8,6 +8,7 @@ import { ensureStorageReady } from '../core/storageManager';
 interface PluginContainerProps {
   pluginId: string;
   sourceUrl: string;
+  styleMode?: 'shadow' | 'legacy';
   mode?: 'embedded' | 'fullpage';
   onReady?: (plugin: IPlugin) => void;
 }
@@ -63,6 +64,7 @@ async function waitForMountReady(node: HTMLElement, timeoutMs = 1200): Promise<v
 export function PluginContainer({
   pluginId,
   sourceUrl,
+  styleMode = 'shadow',
   mode = 'embedded',
   onReady
 }: PluginContainerProps) {
@@ -96,7 +98,9 @@ export function PluginContainer({
 
     void (async () => {
       try {
-        const plugin = await installAndLoadPlugin(sourceUrl, pluginId, controller.signal);
+        const plugin = await installAndLoadPlugin(sourceUrl, pluginId, controller.signal, {
+          styleMode
+        });
         const mountPoint = mountRootRef.current;
 
         console.info(`${CONTAINER_LOG_PREFIX} plugin loaded`, {
@@ -231,7 +235,7 @@ export function PluginContainer({
         });
       }
     };
-  }, [pluginId, sourceUrl]);
+  }, [pluginId, sourceUrl, styleMode]);
 
   return (
     <section className={`plugin-shell ${mode === 'fullpage' ? 'plugin-shell-fullpage' : ''}`} aria-live="polite">

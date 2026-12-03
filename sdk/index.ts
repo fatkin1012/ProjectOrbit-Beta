@@ -17,9 +17,19 @@ export interface IEventBus {
   off<T = unknown>(eventName: string, handler: (payload: T) => void): void;
 }
 
+export interface IPluginStyles {
+  /**
+   * Attach a CSS fragment scoped to this plugin's container (the shadow root
+   * for shadow-mode plugins). Prefer this over appending <style> to
+   * document.head so styles cannot leak into the host or other plugins.
+   */
+  attach(cssText: string): void;
+}
+
 export interface IAppContext {
   storage: IStorageProxy;
   eventBus: IEventBus;
+  styles: IPluginStyles;
   theme: 'light' | 'dark' | 'system';
   initialConfig: Record<string, unknown>;
 }
