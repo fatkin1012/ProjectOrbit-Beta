@@ -28,6 +28,8 @@ import {
   getStorageAuditRecords,
   importIndexedDbBackup,
   runStorageProbe,
+  summarizeIndexedDbBackup,
+  type BackupSummary,
   type StorageAuditRecord
 } from './core/storageManager';
 
@@ -281,6 +283,12 @@ export default function App() {
   const [isClearingPluginCache, setIsClearingPluginCache] = useState(false);
   const [isExportingBackup, setIsExportingBackup] = useState(false);
   const [isImportingBackup, setIsImportingBackup] = useState(false);
+  const [importBackupMode, setImportBackupMode] = useState<'replace' | 'merge'>('replace');
+  const [pendingBackupImport, setPendingBackupImport] = useState<{
+    fileName: string;
+    raw: unknown;
+    summary: BackupSummary;
+  } | null>(null);
   const [auditRecords, setAuditRecords] = useState<StorageAuditRecord[]>([]);
   const [updatingPluginId, setUpdatingPluginId] = useState<string | null>(null);
   const [revokingPluginId, setRevokingPluginId] = useState<string | null>(null);
@@ -508,32 +516,43 @@ export default function App() {
       return;
     }
 
-    const confirmed = window.confirm(
-      'Importing this backup will replace all current IndexedDB data. Continue?'
-    );
-    if (!confirmed) {
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text) as unknown;
+      const summary = summarizeIndexedDbBackup(parsed);
+      setPendingBackupImport({ fileName: file.name, raw: parsed, summary });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Unknown backup import error.';
+      setProbeMessage(`Backup import failed: ${message}`);
+    } finally {
       event.target.value = '';
+    }
+  }
+
+  async function confirmBackupImport(): Promise<void> {
+    if (!pendingBackupImport) {
       return;
     }
 
     setIsImportingBackup(true);
 
     try {
-      const text = await file.text();
-      const parsed = JSON.parse(text) as unknown;
-      const result = await importIndexedDbBackup(parsed);
+      const result = await importIndexedDbBackup(pendingBackupImport.raw, {
+        mode: importBackupMode
+      });
       setProbeMessage(
-        `Backup imported from ${file.name}: ${result.kvCount} kv entries and ${result.codeCount} plugin code entries restored.`
+        `Backup imported from ${pendingBackupImport.fileName} (${result.mode}): ` +
+          `${result.kvCount} kv entries and ${result.codeCount} plugin code entries written.`
       );
 
       const activeId = activeInstalledPlugin?.id;
       setAuditRecords(getStorageAuditRecords(activeId));
+      setPendingBackupImport(null);
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Unknown backup import error.';
       setProbeMessage(`Backup import failed: ${message}`);
     } finally {
       setIsImportingBackup(false);
-      event.target.value = '';
     }
   }
 
@@ -1089,6 +1108,19 @@ export default function App() {
                     >
                       {isExportingBackup ? 'Exporting Backup...' : 'Export IndexedDB Backup'}
                     </button>
+                    <label className="backup-mode-field">
+                      <span>Import mode</span>
+                      <select
+                        value={importBackupMode}
+                        onChange={(event) =>
+                          setImportBackupMode(event.target.value as 'replace' | 'merge')
+                        }
+                        disabled={isImportingBackup}
+                      >
+                        <option value="replace">Replace（清空後還原）</option>
+                        <option value="merge">Merge（只覆蓋重複 key）</option>
+                      </select>
+                    </label>
                     <button
                       type="button"
                       className="host-btn"
@@ -1269,6 +1301,62 @@ export default function App() {
                 disabled={isInstalling}
               >
                 {isInstalling ? '安裝中…' : '確認安裝'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {pendingBackupImport && (
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="backup-import-title"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget && !isImportingBackup) {
+              setPendingBackupImport(null);
+            }
+          }}
+        >
+          <div className="modal-card">
+            <h2 id="backup-import-title">匯入 IndexedDB 備份</h2>
+            <p className="modal-meta">檔案：{pendingBackupImport.fileName}</p>
+
+            <ul className="modal-perms">
+              <li>Schema 版本：v{pendingBackupImport.summary.schemaVersion}</li>
+              <li>Plugin 資料（kv）：{pendingBackupImport.summary.kvCount} 筆</li>
+              <li>Plugin 程式碼：{pendingBackupImport.summary.pluginCodeCount} 筆</li>
+              <li>
+                檔案大小：{(pendingBackupImport.summary.sizeBytes / 1024).toFixed(1)} KB
+              </li>
+              <li>
+                匯入模式：{importBackupMode === 'replace' ? 'Replace（清空後還原）' : 'Merge（只覆蓋重複 key）'}
+              </li>
+            </ul>
+
+            {importBackupMode === 'replace' && (
+              <div className="modal-warning">
+                Replace 模式會先清空現有 IndexedDB 資料，再寫入備份內容。
+              </div>
+            )}
+
+            <div className="modal-actions">
+              <button
+                type="button"
+                className="host-btn"
+                onClick={() => setPendingBackupImport(null)}
+                disabled={isImportingBackup}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                className="host-btn modal-primary"
+                onClick={() => void confirmBackupImport()}
+                disabled={isImportingBackup}
+              >
+                {isImportingBackup ? '匯入中…' : '確認匯入'}
               </button>
             </div>
           </div>

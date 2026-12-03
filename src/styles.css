@@ -438,6 +438,24 @@ body.orbit-hub-view #root {
   flex-wrap: wrap;
 }
 
+.backup-mode-field {
+  display: inline-flex;
+  flex-direction: column;
+  gap: 0.2rem;
+  font-size: 0.78rem;
+  color: var(--color-text-muted);
+}
+
+.backup-mode-field select {
+  min-height: 36px;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-sm);
+  background: var(--color-bg-soft);
+  color: var(--color-text);
+  padding: 0.2rem 0.5rem;
+  font-size: 0.85rem;
+}
+
 .probe-message {
   margin-top: var(--space-3);
 }

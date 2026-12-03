@@ -37,6 +37,29 @@ export interface IndexedDbBackupV1 {
   };
 }
 
+export interface IndexedDbBackupV2 {
+  format: 'orbit-indexeddb-backup';
+  schemaVersion: 2;
+  dbName: string;
+  dbVersion: number;
+  exportedAt: number;
+  stores: {
+    kv: Array<BackupStoreEntry<string, IDataEnvelope<unknown>>>;
+    pluginCode: Array<BackupStoreEntry<string, { code: string; updatedAt: number }>>;
+  };
+}
+
+export type IndexedDbBackup = IndexedDbBackupV1 | IndexedDbBackupV2;
+
+export interface BackupSummary {
+  schemaVersion: number;
+  kvCount: number;
+  pluginCodeCount: number;
+  sizeBytes: number;
+}
+
+export const BACKUP_MAX_BYTES = 200 * 1024 * 1024;
+
 export interface StorageAuditRecord {
   ts: number;
   pluginId: string;
@@ -233,12 +256,15 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
 }
 
-function assertIndexedDbBackupV1(raw: unknown): asserts raw is IndexedDbBackupV1 {
+function assertIndexedDbBackup(raw: unknown): asserts raw is IndexedDbBackup {
   if (!isRecord(raw)) {
     throw new Error('Backup payload must be a JSON object.');
   }
 
-  if (raw.format !== 'orbit-indexeddb-backup' || raw.schemaVersion !== 1) {
+  if (
+    raw.format !== 'orbit-indexeddb-backup' ||
+    (raw.schemaVersion !== 1 && raw.schemaVersion !== 2)
+  ) {
     throw new Error('Unsupported backup format or schema version.');
   }
 
@@ -660,7 +686,7 @@ export async function clearPluginGrantRecords(): Promise<number> {
   return keys.length;
 }
 
-export async function exportIndexedDbBackup(): Promise<IndexedDbBackupV1> {
+export async function exportIndexedDbBackup(): Promise<IndexedDbBackupV2> {
   const db = await getDb();
   const tx = db.transaction([KV_STORE, CODE_STORE], 'readonly');
 
@@ -684,7 +710,7 @@ export async function exportIndexedDbBackup(): Promise<IndexedDbBackupV1> {
 
   return {
     format: 'orbit-indexeddb-backup',
-    schemaVersion: 1,
+    schemaVersion: 2,
     dbName: DB_NAME,
     dbVersion: DB_VERSION,
     exportedAt: Date.now(),
@@ -695,14 +721,54 @@ export async function exportIndexedDbBackup(): Promise<IndexedDbBackupV1> {
   };
 }
 
-export async function importIndexedDbBackup(raw: unknown): Promise<{ kvCount: number; codeCount: number }> {
-  assertIndexedDbBackupV1(raw);
+function estimateBackupBytes(raw: unknown): number {
+  try {
+    return JSON.stringify(raw)?.length ?? 0;
+  } catch {
+    return Number.POSITIVE_INFINITY;
+  }
+}
+
+export function summarizeIndexedDbBackup(raw: unknown): BackupSummary {
+  assertIndexedDbBackup(raw);
+
+  return {
+    schemaVersion: raw.schemaVersion,
+    kvCount: raw.stores.kv.length,
+    pluginCodeCount: raw.stores.pluginCode.length,
+    sizeBytes: estimateBackupBytes(raw)
+  };
+}
+
+export interface ImportBackupOptions {
+  mode?: 'replace' | 'merge';
+  /** Test/embedding override for the 200MB guard. */
+  maxBytes?: number;
+}
+
+export async function importIndexedDbBackup(
+  raw: unknown,
+  options?: ImportBackupOptions
+): Promise<{ kvCount: number; codeCount: number; mode: 'replace' | 'merge' }> {
+  assertIndexedDbBackup(raw);
+
+  const mode = options?.mode ?? 'replace';
+  const maxBytes = options?.maxBytes ?? BACKUP_MAX_BYTES;
+  const sizeBytes = estimateBackupBytes(raw);
+
+  if (sizeBytes > maxBytes) {
+    throw new Error(
+      `Backup is too large (${sizeBytes} bytes; limit ${maxBytes} bytes). Import rejected.`
+    );
+  }
 
   const db = await getDb();
   const tx = db.transaction([KV_STORE, CODE_STORE], 'readwrite');
 
-  await tx.objectStore(KV_STORE).clear();
-  await tx.objectStore(CODE_STORE).clear();
+  if (mode === 'replace') {
+    await tx.objectStore(KV_STORE).clear();
+    await tx.objectStore(CODE_STORE).clear();
+  }
 
   for (const entry of raw.stores.kv) {
     await tx.objectStore(KV_STORE).put(entry.value, entry.key);
@@ -716,6 +782,7 @@ export async function importIndexedDbBackup(raw: unknown): Promise<{ kvCount: nu
 
   return {
     kvCount: raw.stores.kv.length,
-    codeCount: raw.stores.pluginCode.length
+    codeCount: raw.stores.pluginCode.length,
+    mode
   };
 }
