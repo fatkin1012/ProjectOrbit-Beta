@@ -5,7 +5,18 @@ import reactRefresh from 'eslint-plugin-react-refresh';
 import tseslint from 'typescript-eslint';
 
 export default tseslint.config(
-  { ignores: ['dist', 'release', 'node_modules', 'coverage', '.tmp-orbit-taskboard'] },
+  {
+    ignores: [
+      'dist',
+      'release',
+      'node_modules',
+      'coverage',
+      '.tmp-orbit-taskboard',
+      'public/e2e-fixtures',
+      'test-results',
+      'playwright-report'
+    ]
+  },
   js.configs.recommended,
   ...tseslint.configs.recommended,
   reactHooks.configs.flat.recommended,

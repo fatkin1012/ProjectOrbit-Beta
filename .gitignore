@@ -5,6 +5,8 @@ coverage
 .eslintcache
 vite.config.js
 vite.config.d.ts
+test-results/
+playwright-report/
 
 .tmp-orbit-taskboard/
 release/

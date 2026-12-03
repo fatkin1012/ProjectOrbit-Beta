@@ -12,6 +12,9 @@ declare global {
         set: (payload: string) => Promise<boolean>;
       };
     };
+    __ORBIT_DEBUG__?: {
+      listenerCount: () => number;
+    };
   }
 }
 

@@ -738,7 +738,6 @@ export default function App() {
       );
       return [nextRecord, ...withoutCurrent];
     });
-    setActivePane(pluginPaneId(plugin.id));
   }
 
   function openPluginPane(targetPluginId: string): void {
@@ -1053,6 +1052,7 @@ export default function App() {
         forceReload: true,
         styleMode: manifest ? manifest.styleMode ?? 'shadow' : 'legacy'
       });
+      openPluginPane(discoveredPlugin.id);
     } catch (error) {
       setValidationError(error instanceof Error ? error.message : 'Plugin install failed.');
     } finally {

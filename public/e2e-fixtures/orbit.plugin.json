@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "id": "com.orbit.e2e-fixture",
+  "name": "E2E Fixture",
+  "version": "1.0.0",
+  "minHostVersion": "0.4.0",
+  "entry": "plugin.js",
+  "permissions": {
+    "storage": true,
+    "events": {
+      "emit": ["orbit.e2e.*"],
+      "on": ["orbit.e2e.*"]
+    }
+  },
+  "styleMode": "shadow"
+}
