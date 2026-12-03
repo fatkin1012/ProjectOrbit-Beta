@@ -27,6 +27,12 @@ import {
   removeTab
 } from './core/tabManager';
 import {
+  clampSplitRatio,
+  normalizeSplitPrefs,
+  pickSecondaryPlugin,
+  type SplitPrefs
+} from './core/splitView';
+import {
   installAndLoadPlugin,
   normalizePluginSourceUrl,
   pluginCodeCacheKey
@@ -70,6 +76,7 @@ type UrlConversionMode = 'none' | 'raw' | 'jsdelivr';
 const INSTALLED_PLUGINS_STORAGE_KEY = 'orbit-hub.installed-plugins';
 const URL_CONVERSION_MODE_STORAGE_KEY = 'orbit-hub.url-conversion-mode';
 const OPEN_TABS_STORAGE_KEY = 'orbit-hub.open-tabs';
+const SPLIT_VIEW_STORAGE_KEY = 'orbit-hub.split-view';
 
 const URL_CONVERSION_OPTIONS: Array<{ value: UrlConversionMode; label: string }> = [
   { value: 'none', label: 'Keep input URL as-is' },
@@ -298,6 +305,10 @@ export default function App() {
     normalizeOpenTabs(localStorage.getItem(OPEN_TABS_STORAGE_KEY))
   );
   const [attentionPluginId, setAttentionPluginId] = useState<string | null>(null);
+  const [splitPrefs, setSplitPrefs] = useState<SplitPrefs>(() =>
+    normalizeSplitPrefs(localStorage.getItem(SPLIT_VIEW_STORAGE_KEY))
+  );
+  const [isNarrowViewport, setIsNarrowViewport] = useState(false);
   const [sourceUrl, setSourceUrl] = useState(DEFAULT_PLUGIN_URL);
   const [urlConversionMode, setUrlConversionMode] = useState<UrlConversionMode>(() =>
     loadUrlConversionModeFromLocalStorage()
@@ -330,6 +341,7 @@ export default function App() {
   const [editingPluginId, setEditingPluginId] = useState<string | null>(null);
   const [editingPluginNameDraft, setEditingPluginNameDraft] = useState('');
   const importBackupInputRef = useRef<HTMLInputElement | null>(null);
+  const paneStackRef = useRef<HTMLDivElement | null>(null);
 
   const grantsById = useMemo(() => {
     const map = new Map<string, PluginGrant>();
@@ -349,6 +361,14 @@ export default function App() {
   }, [activePane, installedPlugins]);
 
   const isPluginPaneActive = activeInstalledPlugin !== null;
+  const activePluginId = toPluginIdFromPane(activePane);
+  const effectiveSecondaryId =
+    splitPrefs.enabled && !isNarrowViewport && splitPrefs.secondaryId
+      ? splitPrefs.secondaryId !== activePluginId && openTabs.includes(splitPrefs.secondaryId)
+        ? splitPrefs.secondaryId
+        : null
+      : null;
+  const isSplitView = Boolean(effectiveSecondaryId);
   const convertedSourceUrlPreview = useMemo(
     () => convertPluginUrlByMode(sourceUrl, urlConversionMode),
     [sourceUrl, urlConversionMode]
@@ -448,6 +468,37 @@ export default function App() {
       window.removeEventListener('orbit:attention', onAttention);
     };
   }, []);
+
+  useEffect(() => {
+    localStorage.setItem(SPLIT_VIEW_STORAGE_KEY, JSON.stringify(splitPrefs));
+  }, [splitPrefs]);
+
+  useEffect(() => {
+    if (typeof window.matchMedia !== 'function') {
+      return;
+    }
+
+    const query = window.matchMedia('(max-width: 900px)');
+    const update = () => setIsNarrowViewport(query.matches);
+    update();
+    query.addEventListener('change', update);
+
+    return () => {
+      query.removeEventListener('change', update);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!splitPrefs.enabled) {
+      return;
+    }
+
+    setSplitPrefs((previous) => {
+      const primaryId = toPluginIdFromPane(activePane);
+      const secondary = pickSecondaryPlugin(openTabs, primaryId, previous.secondaryId);
+      return secondary === previous.secondaryId ? previous : { ...previous, secondaryId: secondary };
+    });
+  }, [openTabs, activePane, splitPrefs.enabled]);
 
   useEffect(() => {
     if (!isInstalledPluginsHydrated) {
@@ -724,6 +775,63 @@ export default function App() {
       const fallback = nextTabs[nextTabs.length - 1];
       setActivePane(fallback ? pluginPaneId(fallback) : 'workspace');
     }
+  }
+
+  function toggleSplitView(): void {
+    if (splitPrefs.enabled) {
+      setSplitPrefs((previous) => ({ ...previous, enabled: false }));
+      return;
+    }
+
+    const primaryId = toPluginIdFromPane(activePane) ?? openTabs[0] ?? null;
+    const secondary = pickSecondaryPlugin(openTabs, primaryId, splitPrefs.secondaryId);
+
+    if (!primaryId || !secondary) {
+      setProbeMessage('需要至少兩個開啟中的插件才能使用分割檢視。');
+      return;
+    }
+
+    setSplitPrefs((previous) => ({ ...previous, enabled: true, secondaryId: secondary }));
+  }
+
+  function selectSplitPrimary(pluginId: string): void {
+    setActivePane(pluginPaneId(pluginId));
+    setSplitPrefs((previous) => ({
+      ...previous,
+      secondaryId:
+        previous.secondaryId === pluginId
+          ? pickSecondaryPlugin(openTabs, pluginId, null)
+          : previous.secondaryId
+    }));
+  }
+
+  function selectSplitSecondary(pluginId: string): void {
+    if (pluginId === toPluginIdFromPane(activePane)) {
+      return;
+    }
+
+    setSplitPrefs((previous) => ({ ...previous, secondaryId: pluginId }));
+  }
+
+  function handleSplitPointerDown(event: React.PointerEvent<HTMLDivElement>): void {
+    event.preventDefault();
+    const stack = paneStackRef.current;
+    if (!stack) {
+      return;
+    }
+
+    const rect = stack.getBoundingClientRect();
+    const onMove = (moveEvent: PointerEvent) => {
+      const ratio = clampSplitRatio((moveEvent.clientX - rect.left) / rect.width);
+      setSplitPrefs((previous) => ({ ...previous, ratio }));
+    };
+    const onUp = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+    };
+
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
   }
 
   async function removeInstalledPlugin(targetPluginId: string): Promise<void> {
@@ -1379,9 +1487,59 @@ export default function App() {
                 </div>
               );
             })}
+            <button
+              type="button"
+              className={`host-btn plugin-split-toggle ${splitPrefs.enabled ? 'is-active' : ''}`}
+              onClick={toggleSplitView}
+              title="Toggle split view"
+            >
+              {splitPrefs.enabled ? 'Exit Split' : 'Split'}
+            </button>
           </nav>
 
-          <div className="plugin-pane-stack">
+          {isSplitView && (
+            <div className="plugin-split-toolbar">
+              <label>
+                左
+                <select
+                  value={activePluginId ?? ''}
+                  onChange={(event) => selectSplitPrimary(event.target.value)}
+                >
+                  {openTabs.map((tabId) => {
+                    const tabPlugin = installedPlugins.find((plugin) => plugin.id === tabId);
+                    return (
+                      <option key={`split-left-${tabId}`} value={tabId}>
+                        {tabPlugin?.name ?? tabId}
+                      </option>
+                    );
+                  })}
+                </select>
+              </label>
+              <label>
+                右
+                <select
+                  value={effectiveSecondaryId ?? ''}
+                  onChange={(event) => selectSplitSecondary(event.target.value)}
+                >
+                  {openTabs
+                    .filter((tabId) => tabId !== activePluginId)
+                    .map((tabId) => {
+                      const tabPlugin = installedPlugins.find((plugin) => plugin.id === tabId);
+                      return (
+                        <option key={`split-right-${tabId}`} value={tabId}>
+                          {tabPlugin?.name ?? tabId}
+                        </option>
+                      );
+                    })}
+                </select>
+              </label>
+            </div>
+          )}
+
+          <div
+            className={`plugin-pane-stack ${isSplitView ? 'is-split' : ''}`}
+            ref={paneStackRef}
+          >
             {openTabs.map((tabId) => {
               const plugin = installedPlugins.find((item) => item.id === tabId);
               if (!plugin) {
@@ -1390,13 +1548,27 @@ export default function App() {
 
               const paneId = pluginPaneId(plugin.id);
               const isActive = activePane === paneId;
+              const isSecondary = isSplitView && effectiveSecondaryId === plugin.id;
+              const isVisiblePane = isActive || isSecondary;
+              const paneStyle: React.CSSProperties | undefined = isSplitView
+                ? isActive
+                  ? { left: 0, width: `${splitPrefs.ratio * 100}%`, right: 'auto' }
+                  : isSecondary
+                    ? {
+                        left: `${splitPrefs.ratio * 100}%`,
+                        width: `${(1 - splitPrefs.ratio) * 100}%`,
+                        right: 'auto'
+                      }
+                    : undefined
+                : undefined;
 
               return (
                 <ErrorBoundary key={`persisted-pane-${plugin.id}`}>
                   <section
-                    className={`plugin-page ${isActive ? '' : 'pane-hidden'}`}
+                    className={`plugin-page ${isVisiblePane ? '' : 'pane-hidden'}`}
                     role="tabpanel"
-                    aria-hidden={!isActive}
+                    aria-hidden={!isVisiblePane}
+                    style={paneStyle}
                   >
                     {isActive &&
                       createPortal(
@@ -1439,7 +1611,7 @@ export default function App() {
                       sourceUrl={plugin.url}
                       styleMode={plugin.styleMode}
                       preferStoredCode={storedCodePluginIds.includes(plugin.id)}
-                      visible={isActive}
+                      visible={isVisiblePane}
                       mode="fullpage"
                       onReady={(loadedPlugin) =>
                         upsertInstalledPluginFromRuntime(loadedPlugin, plugin.url)
@@ -1449,6 +1621,17 @@ export default function App() {
                 </ErrorBoundary>
               );
             })}
+
+            {isSplitView && (
+              <div
+                className="plugin-split-divider"
+                style={{ left: `${splitPrefs.ratio * 100}%` }}
+                onPointerDown={handleSplitPointerDown}
+                role="separator"
+                aria-orientation="vertical"
+                aria-label="Resize split view"
+              />
+            )}
           </div>
         </section>
       )}
