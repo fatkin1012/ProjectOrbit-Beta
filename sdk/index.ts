@@ -28,6 +28,20 @@ export interface PluginEventEnvelope<T = unknown> {
   };
 }
 
+export interface PluginEventMeta {
+  eventId: string;
+  eventName: string;
+  sourcePluginId: string;
+  correlationId?: string;
+  timestamp: number;
+}
+
+export interface PluginRequestOptions {
+  /** Milliseconds before the request rejects. Defaults to 10000. */
+  timeoutMs?: number;
+  targetPluginId?: string;
+}
+
 export interface IEventBus {
   /**
    * Legacy API. Wraps the payload in a v1 envelope using the caller's plugin id.
@@ -37,8 +51,21 @@ export interface IEventBus {
    * v1 API. The envelope is validated (name, source, TTL, size) before routing.
    */
   emitEvent<T = unknown>(envelope: PluginEventEnvelope<T>): void;
-  on<T = unknown>(eventName: string, handler: (payload: T) => void): void;
+  on<T = unknown>(
+    eventName: string,
+    handler: (payload: T, meta: PluginEventMeta) => void
+  ): void;
   off<T = unknown>(eventName: string, handler: (payload: T) => void): void;
+  /**
+   * Emit a `<name>.request` envelope and resolve with the payload of the first
+   * matching `<name>.result` envelope (same correlationId). Rejects on
+   * `<name>.error`, timeout, or when the context is disposed.
+   */
+  request<TResult = unknown>(
+    eventName: string,
+    payload: unknown,
+    options?: PluginRequestOptions
+  ): Promise<TResult>;
 }
 
 export interface IPluginStyles {

@@ -9,7 +9,7 @@ describe('sharedEventBus', () => {
     sharedEventBus.emit('orbit.test.deliver.final', { value: 42 });
 
     expect(handler).toHaveBeenCalledTimes(1);
-    expect(handler).toHaveBeenCalledWith({ value: 42 });
+    expect(handler.mock.calls[0]?.[0]).toEqual({ value: 42 });
     sharedEventBus.off('orbit.test.deliver.final', handler);
   });
 

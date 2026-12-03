@@ -18,7 +18,10 @@ function createContext(): IAppContext {
       emit() {},
       emitEvent() {},
       on() {},
-      off() {}
+      off() {},
+      request() {
+        return Promise.reject(new Error('not used in sandbox tests'));
+      }
     },
     styles: {
       attach(cssText: string) {

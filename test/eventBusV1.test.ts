@@ -86,7 +86,8 @@ describe('EventBus v1 routing', () => {
 
     sharedEventBus.emit('orbit.test.legacy.final', { hello: 'world' });
 
-    expect(handler).toHaveBeenCalledWith({ hello: 'world' });
+    expect(handler).toHaveBeenCalledTimes(1);
+    expect(handler.mock.calls[0]?.[0]).toEqual({ hello: 'world' });
     sharedEventBus.off('orbit.test.legacy.final', handler);
   });
 
@@ -211,7 +212,7 @@ describe('EventBus v1 routing', () => {
 
   it('records audit entries for invalid legacy emits', () => {
     const a = createAppContext('com.example.a', grantFor('com.example.a'));
-    a.eventBus.emit('not-a-valid-event-name', {});
+    a.eventBus.emit('orbit.bad', {});
 
     const record = getEventAuditRecords()[0];
     expect(record?.outcome).toBe('dropped:invalid');
