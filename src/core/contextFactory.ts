@@ -1,6 +1,12 @@
-import type { IAppContext, IEventBus, IPluginStyles, IStorageProxy } from '@toolbox/sdk';
+import type {
+  IAppContext,
+  IEventBus,
+  IPluginStyles,
+  IStorageProxy,
+  PluginEventEnvelope
+} from '@toolbox/sdk';
 import { isGrantActive, type PluginGrant } from './grants';
-import { sharedEventBus } from './eventBus';
+import { sharedEventBus, type EventBus } from './eventBus';
 import { createStorageProxy } from './storageManager';
 
 interface ScopedEventBus {
@@ -42,7 +48,7 @@ function createDefaultStyles(): TrackedStyles {
  * Wrap the shared bus so every handler registered through this plugin's context
  * can be removed in one call. Unsubscribes made with `off` are also untracked.
  */
-function createScopedEventBus(source: IEventBus): ScopedEventBus {
+function createScopedEventBus(source: EventBus, pluginId: string): ScopedEventBus {
   const registrations: Array<{ eventName: string; handler: (payload: unknown) => void }> = [];
   let disposed = false;
 
@@ -51,7 +57,13 @@ function createScopedEventBus(source: IEventBus): ScopedEventBus {
       if (disposed) {
         return;
       }
-      source.emit(eventName, payload);
+      source.emitFromPlugin(pluginId, eventName, payload);
+    },
+    emitEvent<T = unknown>(envelope: PluginEventEnvelope<T>): void {
+      if (disposed) {
+        return;
+      }
+      source.emitEventFromPlugin(pluginId, envelope);
     },
     on<T = unknown>(eventName: string, handler: (payload: T) => void): void {
       if (disposed) {
@@ -60,7 +72,7 @@ function createScopedEventBus(source: IEventBus): ScopedEventBus {
 
       const wrapped = handler as (payload: unknown) => void;
       registrations.push({ eventName, handler: wrapped });
-      source.on(eventName, wrapped);
+      source.onAs(eventName, wrapped, pluginId);
     },
     off<T = unknown>(eventName: string, handler: (payload: T) => void): void {
       source.off(eventName, handler);
@@ -108,6 +120,9 @@ function createDeniedEventBus(): IEventBus {
     emit<T = unknown>(_eventName: string, _payload: T): void {
       // Dropped: no event permission.
     },
+    emitEvent<T = unknown>(_envelope: PluginEventEnvelope<T>): void {
+      // Dropped: no event permission.
+    },
     on<T = unknown>(_eventName: string, _handler: (payload: T) => void): void {
       // Dropped: no event permission.
     },
@@ -136,7 +151,7 @@ export function createAppContext(pluginId: string, grant?: PluginGrant | null): 
   );
 
   const scopedBus: ScopedEventBus = eventsAllowed
-    ? createScopedEventBus(sharedEventBus)
+    ? createScopedEventBus(sharedEventBus, pluginId)
     : { bus: createDeniedEventBus(), dispose: () => undefined };
   const trackedStyles = createDefaultStyles();
 

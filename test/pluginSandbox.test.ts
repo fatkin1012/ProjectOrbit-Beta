@@ -16,6 +16,7 @@ function createContext(): IAppContext {
     },
     eventBus: {
       emit() {},
+      emitEvent() {},
       on() {},
       off() {}
     },
