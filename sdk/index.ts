@@ -32,6 +32,11 @@ export interface IAppContext {
   styles: IPluginStyles;
   theme: 'light' | 'dark' | 'system';
   initialConfig: Record<string, unknown>;
+  /**
+   * Release everything the host created for this plugin (event handlers,
+   * pending requests, injected styles). Calling it more than once is safe.
+   */
+  dispose(): void;
 }
 
 export interface IPlugin {

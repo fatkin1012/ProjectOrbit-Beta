@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import type { IPlugin } from '@toolbox/sdk';
+import type { IAppContext, IPlugin } from '@toolbox/sdk';
 import { createAppContext } from '../core/contextFactory';
 import { getGrant } from '../core/grants';
 import { installAndLoadPlugin } from '../core/pluginLoader';
@@ -70,6 +70,7 @@ export function PluginContainer({
 }: PluginContainerProps) {
   const mountRootRef = useRef<HTMLDivElement | null>(null);
   const activePluginRef = useRef<IPlugin | null>(null);
+  const activeContextRef = useRef<IAppContext | null>(null);
   const onReadyRef = useRef(onReady);
 
   const [status, setStatus] = useState<'loading' | 'ready' | 'error'>('loading');
@@ -140,6 +141,7 @@ export function PluginContainer({
         });
 
         const context = createAppContext(pluginId, grant);
+        activeContextRef.current = context;
         const mountResult = plugin.mount(mountPoint, context);
 
         activePluginRef.current = plugin;
@@ -209,23 +211,29 @@ export function PluginContainer({
       disposed = true;
       controller.abort();
       const plugin = activePluginRef.current;
+      const context = activeContextRef.current;
       const mountPoint = mountRootRef.current;
 
       activePluginRef.current = null;
+      activeContextRef.current = null;
 
-      if (!plugin || !mountPoint) {
-        return;
+      if (plugin && mountPoint) {
+        console.info(`${CONTAINER_LOG_PREFIX} unmount start`, {
+          pluginId,
+          childElementCount: mountPoint.childElementCount,
+          stylesheetCount: getStylesheetCount()
+        });
+
+        void Promise.resolve(plugin.unmount(mountPoint)).catch((error) => {
+          console.error(`[PluginContainer] unmount failed for ${pluginId}`, error);
+        });
       }
 
-      console.info(`${CONTAINER_LOG_PREFIX} unmount start`, {
-        pluginId,
-        childElementCount: mountPoint.childElementCount,
-        stylesheetCount: getStylesheetCount()
-      });
-
-      void Promise.resolve(plugin.unmount(mountPoint)).catch((error) => {
-        console.error(`[PluginContainer] unmount failed for ${pluginId}`, error);
-      });
+      try {
+        context?.dispose();
+      } catch (error) {
+        console.error(`[PluginContainer] context dispose failed for ${pluginId}`, error);
+      }
 
       const removedStylesOnUnmount = removePluginStylesheets(pluginId);
       if (removedStylesOnUnmount > 0) {

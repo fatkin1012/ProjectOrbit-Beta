@@ -3,21 +3,85 @@ import { isGrantActive, type PluginGrant } from './grants';
 import { sharedEventBus } from './eventBus';
 import { createStorageProxy } from './storageManager';
 
-/**
- * Fallback styles API used when the host has not scoped the plugin to a shadow
- * root (legacy style mode). Appending to document.head keeps the pre-v0.4
- * behaviour, where the legacy sandbox patch redirects these styles.
- */
-function createDefaultStyles(): IPluginStyles {
+interface ScopedEventBus {
+  bus: IEventBus;
+  dispose: () => void;
+}
+
+interface TrackedStyles {
+  styles: IPluginStyles;
+  dispose: () => void;
+}
+
+function createDefaultStyles(): TrackedStyles {
+  const nodes: HTMLStyleElement[] = [];
+
   return {
-    attach(cssText: string): void {
-      if (!cssText.trim()) {
+    styles: {
+      attach(cssText: string): void {
+        if (!cssText.trim()) {
+          return;
+        }
+
+        const style = document.createElement('style');
+        style.textContent = cssText;
+        nodes.push(style);
+        document.head.appendChild(style);
+      }
+    },
+    dispose(): void {
+      for (const node of nodes) {
+        node.remove();
+      }
+      nodes.length = 0;
+    }
+  };
+}
+
+/**
+ * Wrap the shared bus so every handler registered through this plugin's context
+ * can be removed in one call. Unsubscribes made with `off` are also untracked.
+ */
+function createScopedEventBus(source: IEventBus): ScopedEventBus {
+  const registrations: Array<{ eventName: string; handler: (payload: unknown) => void }> = [];
+  let disposed = false;
+
+  const bus: IEventBus = {
+    emit<T = unknown>(eventName: string, payload: T): void {
+      if (disposed) {
+        return;
+      }
+      source.emit(eventName, payload);
+    },
+    on<T = unknown>(eventName: string, handler: (payload: T) => void): void {
+      if (disposed) {
         return;
       }
 
-      const style = document.createElement('style');
-      style.textContent = cssText;
-      document.head.appendChild(style);
+      const wrapped = handler as (payload: unknown) => void;
+      registrations.push({ eventName, handler: wrapped });
+      source.on(eventName, wrapped);
+    },
+    off<T = unknown>(eventName: string, handler: (payload: T) => void): void {
+      source.off(eventName, handler);
+
+      const index = registrations.findIndex(
+        (entry) => entry.eventName === eventName && entry.handler === (handler as unknown)
+      );
+      if (index >= 0) {
+        registrations.splice(index, 1);
+      }
+    }
+  };
+
+  return {
+    bus,
+    dispose(): void {
+      disposed = true;
+      for (const entry of registrations) {
+        source.off(entry.eventName, entry.handler);
+      }
+      registrations.length = 0;
     }
   };
 }
@@ -58,6 +122,11 @@ function createDeniedEventBus(): IEventBus {
  * - no grant or revoked grant  -> storage and events are blocked
  * - active grant               -> storage only if granted; events pass through
  *                                (glob filtering lands in ticket 07)
+ *
+ * The returned context owns everything created for the plugin: `dispose()`
+ * unsubscribes every event handler registered through it, detaches fallback
+ * head styles, and makes the context inert. Extra cleanup hooks can be added
+ * with `registerDisposable` (used by request/result and style resources).
  */
 export function createAppContext(pluginId: string, grant?: PluginGrant | null): IAppContext {
   const active = isGrantActive(grant) ? grant : null;
@@ -66,10 +135,18 @@ export function createAppContext(pluginId: string, grant?: PluginGrant | null): 
     active && (active.permissions?.events?.emit?.length || active.permissions?.events?.on?.length)
   );
 
-  return {
+  const scopedBus: ScopedEventBus = eventsAllowed
+    ? createScopedEventBus(sharedEventBus)
+    : { bus: createDeniedEventBus(), dispose: () => undefined };
+  const trackedStyles = createDefaultStyles();
+
+  const extraDisposers = new Set<() => void>();
+  let disposed = false;
+
+  const context: IAppContext = {
     storage: storageAllowed ? createStorageProxy(pluginId) : createDeniedStorageProxy(pluginId),
-    eventBus: eventsAllowed ? sharedEventBus : createDeniedEventBus(),
-    styles: createDefaultStyles(),
+    eventBus: scopedBus.bus,
+    styles: trackedStyles.styles,
     theme: 'system',
     initialConfig: {
       pluginId,
@@ -77,6 +154,38 @@ export function createAppContext(pluginId: string, grant?: PluginGrant | null): 
       grant: active
         ? { grantedAt: active.grantedAt, legacy: active.legacy, permissions: active.permissions }
         : null
+    },
+    dispose(): void {
+      if (disposed) {
+        return;
+      }
+      disposed = true;
+
+      for (const disposer of extraDisposers) {
+        try {
+          disposer();
+        } catch (error) {
+          console.error('[Context] disposable failed', error);
+        }
+      }
+      extraDisposers.clear();
+
+      scopedBus.dispose();
+      trackedStyles.dispose();
     }
   };
+
+  disposables.set(context, extraDisposers);
+
+  return context;
+}
+
+const disposables = new WeakMap<IAppContext, Set<() => void>>();
+
+/**
+ * Register a cleanup hook tied to a context's lifetime. Internal helper for
+ * host features that allocate resources on the plugin's behalf.
+ */
+export function registerDisposable(context: IAppContext, disposer: () => void): void {
+  disposables.get(context)?.add(disposer);
 }
