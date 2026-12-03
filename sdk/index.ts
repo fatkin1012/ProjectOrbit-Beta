@@ -6,9 +6,28 @@ export interface IDataEnvelope<T> {
   payload: T;
 }
 
+export interface IStorageRecord<T> {
+  payload: T;
+  version: string;
+  updatedAt: number;
+}
+
+export interface IStorageMigration<T> {
+  from: string;
+  to: string;
+  fn: (payload: T) => T | Promise<T>;
+}
+
 export interface IStorageProxy {
   get<T>(key: string): Promise<T | null>;
   save<T>(key: string, payload: T, version: string): Promise<void>;
+  /** Like `get`, but also returns the stored version and last-write time. */
+  getRecord<T>(key: string): Promise<IStorageRecord<T> | null>;
+  /**
+   * Run a migration only when the stored version equals `from`, then write the
+   * result at version `to`. Resolves true when a migration ran.
+   */
+  migrate<T>(key: string, migration: IStorageMigration<T>): Promise<boolean>;
 }
 
 export interface PluginEventEnvelope<T = unknown> {

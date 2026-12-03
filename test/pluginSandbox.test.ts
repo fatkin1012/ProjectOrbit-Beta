@@ -12,6 +12,12 @@ function createContext(): IAppContext {
       },
       async save() {
         // no-op
+      },
+      async getRecord() {
+        return null;
+      },
+      async migrate() {
+        return false;
       }
     },
     eventBus: {
