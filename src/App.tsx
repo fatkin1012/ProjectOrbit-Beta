@@ -3,7 +3,13 @@ import { createPortal } from 'react-dom';
 import type { IPlugin } from '@toolbox/sdk';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { PluginContainer } from './components/PluginContainer';
+import {
+  fetchManifest,
+  satisfiesMinHost,
+  type PluginManifest
+} from './core/manifest';
 import { installAndLoadPlugin, normalizePluginSourceUrl } from './core/pluginLoader';
+import { HOST_VERSION } from './core/version';
 import {
   clearPluginCodeCache,
   clearStorageAuditRecords,
@@ -220,6 +226,10 @@ export default function App() {
   const [isInstalledPluginsHydrated, setIsInstalledPluginsHydrated] = useState(false);
   const [validationError, setValidationError] = useState('');
   const [isInstalling, setIsInstalling] = useState(false);
+  const [pendingInstall, setPendingInstall] = useState<{
+    url: string;
+    manifest: PluginManifest | null;
+  } | null>(null);
   const [probeMessage, setProbeMessage] = useState('');
   const [isProbing, setIsProbing] = useState(false);
   const [isClearingPluginCache, setIsClearingPluginCache] = useState(false);
@@ -566,19 +576,48 @@ export default function App() {
     setIsInstalling(true);
 
     try {
-      // Use a temporary ID for initial load to discover the actual plugin ID
-      const tempId = `plugin-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-      const discoveredPlugin = await installAndLoadPlugin(normalizedUrl, tempId);
-      
-      // Now use the actual plugin ID from the discovered plugin
-      // Re-fetch with correct ID to avoid storage key conflicts
-      const correctId = discoveredPlugin.id || tempId;
-      if (correctId !== tempId) {
-        // Clear the incorrect temporary storage
-        console.info('[App] Correcting plugin ID during install', { tempId, correctId });
+      const { manifest, error } = await fetchManifest(normalizedUrl);
+
+      if (error) {
+        setValidationError(`Manifest 驗證失敗：${error}`);
+        return;
       }
-      
-      upsertInstalledPluginFromRuntime(discoveredPlugin, normalizedUrl, { forceReload: true });
+
+      if (manifest && !satisfiesMinHost(HOST_VERSION, manifest.minHostVersion)) {
+        setValidationError(
+          `此插件需要 Host ${manifest.minHostVersion} 或以上（目前 ${HOST_VERSION}）。`
+        );
+        return;
+      }
+
+      setPendingInstall({ url: normalizedUrl, manifest });
+    } catch (error) {
+      setValidationError(error instanceof Error ? error.message : 'Plugin install failed.');
+    } finally {
+      setIsInstalling(false);
+    }
+  }
+
+  async function confirmInstall() {
+    if (!pendingInstall) return;
+
+    const { url, manifest } = pendingInstall;
+    setPendingInstall(null);
+    setValidationError('');
+    setIsInstalling(true);
+
+    try {
+      const installId =
+        manifest?.id ?? `plugin-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      const discoveredPlugin = await installAndLoadPlugin(url, installId);
+
+      if (manifest && discoveredPlugin.id !== manifest.id) {
+        throw new Error(
+          `manifest id（${manifest.id}）與插件 export id（${discoveredPlugin.id}）不一致`
+        );
+      }
+
+      upsertInstalledPluginFromRuntime(discoveredPlugin, url, { forceReload: true });
     } catch (error) {
       setValidationError(error instanceof Error ? error.message : 'Plugin install failed.');
     } finally {
@@ -996,6 +1035,80 @@ export default function App() {
           </ErrorBoundary>
         );
       })}
+
+      {pendingInstall && (
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="install-consent-title"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget) setPendingInstall(null);
+          }}
+        >
+          <div className="modal-card">
+            <h2 id="install-consent-title">安裝插件</h2>
+
+            {pendingInstall.manifest ? (
+              <>
+                <p className="modal-meta">
+                  <strong>{pendingInstall.manifest.name}</strong> · v
+                  {pendingInstall.manifest.version}
+                  <br />
+                  <code>{pendingInstall.manifest.id}</code>
+                </p>
+                <p className="modal-meta">來源：{pendingInstall.url}</p>
+
+                <h3>權限</h3>
+                <ul className="modal-perms">
+                  <li>
+                    Storage：
+                    {pendingInstall.manifest.permissions?.storage === false ? '不使用' : '使用'}
+                  </li>
+                  <li>
+                    Events 發送：
+                    {pendingInstall.manifest.permissions?.events?.emit?.join(', ') || '（無）'}
+                  </li>
+                  <li>
+                    Events 接收：
+                    {pendingInstall.manifest.permissions?.events?.on?.join(', ') || '（無）'}
+                  </li>
+                  <li>
+                    Network：
+                    {pendingInstall.manifest.permissions?.network?.join(', ') || '（無）'}
+                  </li>
+                </ul>
+              </>
+            ) : (
+              <>
+                <p className="modal-meta">{pendingInstall.url}</p>
+                <div className="modal-warning">
+                  此插件沒有提供 <code>orbit.plugin.json</code>，無法顯示權限。安裝後它將獲得完整存取權限。
+                </div>
+              </>
+            )}
+
+            <div className="modal-actions">
+              <button
+                type="button"
+                className="host-btn"
+                onClick={() => setPendingInstall(null)}
+                disabled={isInstalling}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                className="host-btn modal-primary"
+                onClick={() => void confirmInstall()}
+                disabled={isInstalling}
+              >
+                {isInstalling ? '安裝中…' : '確認安裝'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </main>
   );
 }

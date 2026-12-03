@@ -1,10 +1,11 @@
 import React from 'react';
 import { createRoot } from 'react-dom/client';
 import App from './App';
+import { HOST_VERSION } from './core/version';
 import './styles.css';
 
 window.__TOOLBOX_HOST__ = {
-  version: '0.1.0',
+  version: HOST_VERSION,
   startedAt: Date.now()
 };
 
