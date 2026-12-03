@@ -11,8 +11,32 @@ export interface IStorageProxy {
   save<T>(key: string, payload: T, version: string): Promise<void>;
 }
 
+export interface PluginEventEnvelope<T = unknown> {
+  specVersion: '1.0';
+  eventId: string;
+  eventName: string;
+  sourcePluginId: string;
+  targetPluginId?: string;
+  correlationId?: string;
+  timestamp: number;
+  ttlMs?: number;
+  dedupeKey?: string;
+  payload: T;
+  meta?: {
+    schemaVersion?: string;
+    priority?: 'low' | 'normal' | 'high';
+  };
+}
+
 export interface IEventBus {
+  /**
+   * Legacy API. Wraps the payload in a v1 envelope using the caller's plugin id.
+   */
   emit<T = unknown>(eventName: string, payload: T): void;
+  /**
+   * v1 API. The envelope is validated (name, source, TTL, size) before routing.
+   */
+  emitEvent<T = unknown>(envelope: PluginEventEnvelope<T>): void;
   on<T = unknown>(eventName: string, handler: (payload: T) => void): void;
   off<T = unknown>(eventName: string, handler: (payload: T) => void): void;
 }
