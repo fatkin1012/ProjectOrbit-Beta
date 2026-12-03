@@ -160,6 +160,12 @@ function createDeniedStorageProxy(pluginId: string): IStorageProxy {
     },
     async save<T>(_key: string, _payload: T, _version: string): Promise<void> {
       deny();
+    },
+    async getRecord<T>(_key: string): Promise<{ payload: T; version: string; updatedAt: number } | null> {
+      return deny();
+    },
+    async migrate<T>(): Promise<boolean> {
+      return deny();
     }
   };
 }

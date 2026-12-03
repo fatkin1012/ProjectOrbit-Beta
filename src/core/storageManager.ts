@@ -1,5 +1,5 @@
 import { openDB, type DBSchema, type IDBPDatabase } from 'idb';
-import type { IDataEnvelope, IStorageProxy } from '@toolbox/sdk';
+import type { IDataEnvelope, IStorageMigration, IStorageProxy, IStorageRecord } from '@toolbox/sdk';
 import type { PluginPermissions } from './manifest';
 
 interface ToolboxDBSchema extends DBSchema {
@@ -53,6 +53,54 @@ const CODE_STORE = 'pluginCode';
 const GRANTS_STORE = 'grants';
 const STORAGE_AUDIT_LOG_KEY = 'orbit-hub.storage-audit';
 const STORAGE_AUDIT_MAX = 200;
+const KEY_SIZE_WARN_BYTES = 2 * 1024 * 1024;
+const PLUGIN_SIZE_WARN_BYTES = 50 * 1024 * 1024;
+
+function estimateEnvelopeBytes(envelope: IDataEnvelope<unknown>): number {
+  try {
+    return JSON.stringify(envelope)?.length ?? 0;
+  } catch {
+    return 0;
+  }
+}
+
+async function warnIfQuotaExceeded(
+  pluginId: string,
+  key: string,
+  keyBytes: number
+): Promise<void> {
+  if (keyBytes > KEY_SIZE_WARN_BYTES) {
+    console.warn(
+      `[Storage] Plugin ${pluginId} key "${key}" is ${keyBytes} bytes, above the 2MB advisory limit.`
+    );
+  }
+
+  try {
+    const db = await getDb();
+    const keys = await db.getAllKeys(KV_STORE);
+    const prefix = `plugin:${pluginId}:`;
+    let total = 0;
+
+    for (const storageKey of keys) {
+      if (!String(storageKey).startsWith(prefix)) {
+        continue;
+      }
+
+      const envelope = await db.get(KV_STORE, storageKey as string);
+      if (envelope) {
+        total += estimateEnvelopeBytes(envelope);
+      }
+    }
+
+    if (total > PLUGIN_SIZE_WARN_BYTES) {
+      console.warn(
+        `[Storage] Plugin ${pluginId} uses ~${total} bytes across its keys, above the 50MB advisory limit.`
+      );
+    }
+  } catch (error) {
+    console.warn(`[Storage] Failed to estimate usage for ${pluginId}`, error);
+  }
+}
 
 export interface PluginGrantRecord {
   pluginId: string;
@@ -417,6 +465,7 @@ export function createStorageProxy(pluginId: string): IStorageProxy {
           dataSize: JSON.stringify(envelope).length,
           storageKey
         });
+        void warnIfQuotaExceeded(pluginId, key, estimateEnvelopeBytes(envelope));
       } catch (error) {
         const errorMsg = error instanceof Error ? error.message : String(error);
         console.error(`[Storage] Save failed for ${pluginId}/${key}`, { error: errorMsg, storageKey });
@@ -430,6 +479,94 @@ export function createStorageProxy(pluginId: string): IStorageProxy {
         });
         throw error;
       }
+    },
+
+    async getRecord<T>(key: string): Promise<IStorageRecord<T> | null> {
+      assertValidKey(key);
+
+      try {
+        const db = await getDb();
+        const storageKey = buildStorageKey(pluginId, key);
+        const envelope = await db.get(KV_STORE, storageKey);
+
+        if (!envelope) {
+          appendStorageAudit({
+            ts: Date.now(),
+            pluginId,
+            op: 'get',
+            key,
+            ok: true,
+            detail: 'MISS (record)'
+          });
+          return null;
+        }
+
+        try {
+          assertEnvelope(envelope, pluginId);
+        } catch (error) {
+          console.warn(`[Storage] Invalid envelope for ${storageKey}`, error);
+          return null;
+        }
+
+        const payloadResult = extractEnvelopePayload<T>(envelope);
+        if (!payloadResult.ok) {
+          return null;
+        }
+
+        if (payloadResult.migratedFromLegacyData) {
+          const migratedEnvelope: IDataEnvelope<T> = {
+            pluginId,
+            version: normalizeVersion(envelope.version),
+            timestamp: typeof envelope.timestamp === 'number' ? envelope.timestamp : Date.now(),
+            type: 'PERSIST',
+            payload: payloadResult.payload as T
+          };
+          void db.put(KV_STORE, migratedEnvelope as IDataEnvelope<unknown>, storageKey);
+        }
+
+        return {
+          payload: payloadResult.payload as T,
+          version: normalizeVersion(envelope.version),
+          updatedAt:
+            typeof envelope.timestamp === 'number' ? envelope.timestamp : Date.now()
+        };
+      } catch (error) {
+        console.error(`[Storage] GetRecord failed for ${pluginId}/${key}`, error);
+        return null;
+      }
+    },
+
+    async migrate<T>(key: string, migration: IStorageMigration<T>): Promise<boolean> {
+      assertValidKey(key);
+
+      if (!migration || typeof migration.fn !== 'function') {
+        throw new Error('Migration function is required.');
+      }
+
+      assertValidVersion(migration.from);
+      assertValidVersion(migration.to);
+
+      const current = await this.getRecord<T>(key);
+      if (!current) {
+        return false;
+      }
+
+      if (current.version !== migration.from) {
+        return false;
+      }
+
+      const nextPayload = await migration.fn(current.payload);
+      await this.save(key, nextPayload, migration.to);
+      appendStorageAudit({
+        ts: Date.now(),
+        pluginId,
+        op: 'save',
+        key,
+        ok: true,
+        detail: `MIGRATED ${migration.from} -> ${migration.to}`
+      });
+
+      return true;
     }
   };
 }
