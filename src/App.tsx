@@ -19,17 +19,24 @@ import {
   saveGrant,
   type PluginGrant
 } from './core/grants';
-import { installAndLoadPlugin, normalizePluginSourceUrl } from './core/pluginLoader';
+import {
+  installAndLoadPlugin,
+  normalizePluginSourceUrl,
+  pluginCodeCacheKey
+} from './core/pluginLoader';
 import { HOST_VERSION } from './core/version';
 import {
   clearPluginCodeCache,
   clearStorageAuditRecords,
   exportIndexedDbBackup,
+  getPluginCodeVersions,
   getStorageAuditRecords,
   importIndexedDbBackup,
+  rollbackPluginCode,
   runStorageProbe,
   summarizeIndexedDbBackup,
   type BackupSummary,
+  type PluginCodeVersions,
   type StorageAuditRecord
 } from './core/storageManager';
 
@@ -223,6 +230,20 @@ function formatGrantSummary(grant: PluginGrant | undefined): string {
   return parts.join(' · ');
 }
 
+function formatCodeVersions(versions: PluginCodeVersions | undefined): string {
+  if (!versions?.current) {
+    return '程式碼：未快取';
+  }
+
+  const currentAt = new Date(versions.current.fetchedAt).toLocaleString('zh-HK');
+  if (!versions.previous) {
+    return `程式碼：目前版 ${currentAt}`;
+  }
+
+  const previousAt = new Date(versions.previous.fetchedAt).toLocaleString('zh-HK');
+  return `程式碼：目前版 ${currentAt} · 上一版 ${previousAt}`;
+}
+
 function toRawGithubFromJsDelivr(url: string): string | null {
   const jsDelivrMatch = url.match(/^https:\/\/cdn\.jsdelivr\.net\/gh\/([^/]+)\/([^@/]+)@([^/]+)\/(.+)$/i);
   if (!jsDelivrMatch) {
@@ -272,6 +293,8 @@ export default function App() {
   const [installedPlugins, setInstalledPlugins] = useState<InstalledPlugin[]>([]);
   const [isInstalledPluginsHydrated, setIsInstalledPluginsHydrated] = useState(false);
   const [grants, setGrants] = useState<PluginGrant[]>([]);
+  const [codeVersions, setCodeVersions] = useState<Record<string, PluginCodeVersions>>({});
+  const [storedCodePluginIds, setStoredCodePluginIds] = useState<string[]>([]);
   const [validationError, setValidationError] = useState('');
   const [isInstalling, setIsInstalling] = useState(false);
   const [pendingInstall, setPendingInstall] = useState<{
@@ -379,6 +402,37 @@ export default function App() {
   useEffect(() => {
     localStorage.setItem(URL_CONVERSION_MODE_STORAGE_KEY, urlConversionMode);
   }, [urlConversionMode]);
+
+  useEffect(() => {
+    if (!isInstalledPluginsHydrated) {
+      return;
+    }
+
+    let isCancelled = false;
+
+    void (async () => {
+      const entries = await Promise.all(
+        installedPlugins.map(async (plugin) => {
+          try {
+            const versions = await getPluginCodeVersions(
+              pluginCodeCacheKey(plugin.id, plugin.url)
+            );
+            return [plugin.id, versions] as const;
+          } catch {
+            return [plugin.id, { current: null, previous: null }] as const;
+          }
+        })
+      );
+
+      if (!isCancelled) {
+        setCodeVersions(Object.fromEntries(entries));
+      }
+    })();
+
+    return () => {
+      isCancelled = true;
+    };
+  }, [installedPlugins, isInstalledPluginsHydrated]);
 
   useEffect(() => {
     const activeId = activeInstalledPlugin?.id;
@@ -623,7 +677,7 @@ export default function App() {
     }
   }
 
-  function updateInstalledPlugin(targetPluginId: string): void {
+  function bumpPluginRevision(targetPluginId: string): void {
     setUpdatingPluginId(targetPluginId);
 
     const now = Date.now();
@@ -649,6 +703,39 @@ export default function App() {
     window.setTimeout(() => {
       setUpdatingPluginId((current) => (current === targetPluginId ? null : current));
     }, 600);
+  }
+
+  function updateInstalledPlugin(targetPluginId: string): void {
+    // A manual update means "fetch the latest remote code" again.
+    setStoredCodePluginIds((previous) =>
+      previous.filter((pluginId) => pluginId !== targetPluginId)
+    );
+    bumpPluginRevision(targetPluginId);
+  }
+
+  async function handleRollbackPlugin(plugin: InstalledPlugin): Promise<void> {
+    const cacheKey = pluginCodeCacheKey(plugin.id, plugin.url);
+
+    try {
+      const rolledBack = await rollbackPluginCode(cacheKey);
+      if (!rolledBack) {
+        setProbeMessage(`「${plugin.name}」沒有上一版可回滾。`);
+        return;
+      }
+
+      setStoredCodePluginIds((previous) =>
+        previous.includes(plugin.id) ? previous : [...previous, plugin.id]
+      );
+
+      const versions = await getPluginCodeVersions(cacheKey);
+      setCodeVersions((previous) => ({ ...previous, [plugin.id]: versions }));
+      setProbeMessage(`「${plugin.name}」已切換到上一版程式碼。`);
+      bumpPluginRevision(plugin.id);
+    } catch (error) {
+      setProbeMessage(
+        `Rollback failed: ${error instanceof Error ? error.message : 'Unknown error.'}`
+      );
+    }
   }
 
   function startEditingPluginName(plugin: InstalledPlugin): void {
@@ -1023,6 +1110,9 @@ export default function App() {
                             <small className={`grant-summary ${grantActive ? '' : 'grant-revoked'}`}>
                               {formatGrantSummary(grant)}
                             </small>
+                            <small className="code-version-summary">
+                              {formatCodeVersions(codeVersions[plugin.id])}
+                            </small>
                           </div>
                           <div className="installed-actions">
                             <button
@@ -1048,6 +1138,15 @@ export default function App() {
                                 disabled={revokingPluginId === plugin.id}
                               >
                                 {revokingPluginId === plugin.id ? 'Revoking...' : 'Revoke'}
+                              </button>
+                            )}
+                            {codeVersions[plugin.id]?.previous && (
+                              <button
+                                type="button"
+                                className="host-btn inline-rollback-btn"
+                                onClick={() => void handleRollbackPlugin(plugin)}
+                              >
+                                Rollback
                               </button>
                             )}
                             <button
@@ -1223,6 +1322,7 @@ export default function App() {
                 pluginId={plugin.id}
                 sourceUrl={plugin.url}
                 styleMode={plugin.styleMode}
+                preferStoredCode={storedCodePluginIds.includes(plugin.id)}
                 mode="fullpage"
                 onReady={(loadedPlugin) =>
                   upsertInstalledPluginFromRuntime(loadedPlugin, plugin.url)

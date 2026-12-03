@@ -399,7 +399,8 @@ body.orbit-hub-view #root {
 .inline-open-btn,
 .inline-update-btn,
 .inline-delete-btn,
-.inline-revoke-btn {
+.inline-revoke-btn,
+.inline-rollback-btn {
   min-height: 36px;
   margin-top: 0;
   border-radius: var(--radius-sm);
@@ -416,6 +417,10 @@ body.orbit-hub-view #root {
   background: var(--color-action-muted);
 }
 
+.inline-rollback-btn {
+  background: var(--color-action-muted);
+}
+
 .inline-delete-btn {
   background: var(--color-action-muted);
 }
@@ -429,6 +434,21 @@ body.orbit-hub-view #root {
 .grant-summary.grant-revoked {
   color: #9b2c2c;
   font-weight: 600;
+}
+
+.code-version-summary {
+  color: var(--color-text-muted);
+  font-size: 0.76rem;
+  line-height: 1.35;
+}
+
+.plugin-rollback-notice {
+  margin: 0.5rem 0 0;
+  padding: 0.55rem 0.8rem;
+  border-radius: var(--radius-sm);
+  background: #fff4d6;
+  color: #7a5a00;
+  font-size: 0.85rem;
 }
 
 .ops-actions {
