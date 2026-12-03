@@ -1,7 +1,7 @@
 const path = require('node:path');
 const fs = require('node:fs/promises');
 const fsSync = require('node:fs');
-const { app, BrowserWindow } = require('electron');
+const { app, BrowserWindow, shell } = require('electron');
 const { ipcMain } = require('electron');
 
 const INSTALLED_PLUGINS_FILE = 'installed-plugins.json';
@@ -72,8 +72,54 @@ function createWindow() {
   });
 
   const devServerUrl = process.argv[2];
+  const isDevServer = Boolean(devServerUrl && /^https?:\/\//i.test(devServerUrl));
+  const allowedOrigin = isDevServer ? new URL(devServerUrl).origin : null;
+  const devToolsAllowed = isDevServer || process.env.ORBIT_ALLOW_DEVTOOLS === '1';
 
-  if (devServerUrl && /^https?:\/\//i.test(devServerUrl)) {
+  // External https links open in the system browser, never in an app window.
+  window.webContents.setWindowOpenHandler(({ url }) => {
+    if (/^https?:\/\//i.test(url)) {
+      void shell.openExternal(url);
+    }
+    return { action: 'deny' };
+  });
+
+  // Only the app itself may navigate this window.
+  window.webContents.on('will-navigate', (event, url) => {
+    const isAppUrl = allowedOrigin ? url.startsWith(allowedOrigin) : url.startsWith('file://');
+    if (isAppUrl) {
+      return;
+    }
+
+    event.preventDefault();
+    if (/^https?:\/\//i.test(url)) {
+      void shell.openExternal(url);
+    }
+  });
+
+  // Block <webview> attachment entirely.
+  window.webContents.on('will-attach-webview', (event) => {
+    event.preventDefault();
+  });
+
+  // Production builds keep DevTools closed unless explicitly enabled.
+  window.webContents.on('before-input-event', (event, input) => {
+    if (devToolsAllowed || input.type !== 'keyDown') {
+      return;
+    }
+
+    const key = String(input.key || '').toLowerCase();
+    const devToolsShortcut =
+      key === 'f12' ||
+      (input.control && input.shift && key === 'i') ||
+      (input.meta && input.alt && key === 'i');
+
+    if (devToolsShortcut) {
+      event.preventDefault();
+    }
+  });
+
+  if (isDevServer) {
     window.loadURL(devServerUrl);
     window.webContents.openDevTools({ mode: 'detach' });
   } else {
