@@ -9,10 +9,7 @@ interface ToolboxDBSchema extends DBSchema {
   };
   pluginCode: {
     key: string;
-    value: {
-      code: string;
-      updatedAt: number;
-    };
+    value: PluginCodeRecord;
   };
   grants: {
     key: string;
@@ -59,6 +56,48 @@ export interface BackupSummary {
 }
 
 export const BACKUP_MAX_BYTES = 200 * 1024 * 1024;
+
+export interface PluginCodeVersion {
+  code: string;
+  fetchedAt: number;
+  hash: string;
+}
+
+export interface PluginCodeRecord {
+  code: string;
+  updatedAt: number;
+  current?: PluginCodeVersion;
+  previous?: PluginCodeVersion;
+}
+
+export interface PluginCodeVersions {
+  current: PluginCodeVersion | null;
+  previous: PluginCodeVersion | null;
+}
+
+function hashPluginCode(code: string): string {
+  let hash = 0x811c9dc5;
+  for (let index = 0; index < code.length; index += 1) {
+    hash ^= code.charCodeAt(index);
+    hash = Math.imul(hash, 0x01000193);
+  }
+
+  return (hash >>> 0).toString(16);
+}
+
+/** Normalise legacy { code, updatedAt } records into versioned form. */
+function normalizeCodeRecord(record: PluginCodeRecord): PluginCodeVersions {
+  const current =
+    record.current ??
+    (record.code
+      ? { code: record.code, fetchedAt: record.updatedAt, hash: hashPluginCode(record.code) }
+      : null);
+
+  return {
+    current,
+    previous: record.previous ?? null
+  };
+}
 
 export interface StorageAuditRecord {
   ts: number;
@@ -607,7 +646,26 @@ export async function savePluginCode(id: string, jsCodeString: string): Promise<
   }
 
   const db = await getDb();
-  await db.put(CODE_STORE, { code: jsCodeString, updatedAt: Date.now() }, id);
+  const existing = await db.get(CODE_STORE, id);
+  const versions = existing ? normalizeCodeRecord(existing) : { current: null, previous: null };
+  const nextHash = hashPluginCode(jsCodeString);
+
+  // Re-loading identical code must not push the good version out of `previous`.
+  if (versions.current?.hash === nextHash) {
+    if (existing && existing.code !== jsCodeString) {
+      await db.put(CODE_STORE, { ...existing, code: jsCodeString }, id);
+    }
+    return;
+  }
+
+  const record: PluginCodeRecord = {
+    code: jsCodeString,
+    updatedAt: Date.now(),
+    current: { code: jsCodeString, fetchedAt: Date.now(), hash: nextHash },
+    previous: versions.current ?? undefined
+  };
+
+  await db.put(CODE_STORE, record, id);
 }
 
 export async function getPluginCode(id: string): Promise<string | null> {
@@ -618,6 +676,51 @@ export async function getPluginCode(id: string): Promise<string | null> {
   const db = await getDb();
   const record = await db.get(CODE_STORE, id);
   return record?.code ?? null;
+}
+
+export async function getPluginCodeVersions(id: string): Promise<PluginCodeVersions> {
+  if (!id.trim()) {
+    throw new Error('Plugin id cannot be empty.');
+  }
+
+  const db = await getDb();
+  const record = await db.get(CODE_STORE, id);
+  if (!record) {
+    return { current: null, previous: null };
+  }
+
+  return normalizeCodeRecord(record);
+}
+
+/**
+ * Swap current and previous code. Returns false when there is no previous
+ * version to fall back to.
+ */
+export async function rollbackPluginCode(id: string): Promise<boolean> {
+  if (!id.trim()) {
+    throw new Error('Plugin id cannot be empty.');
+  }
+
+  const db = await getDb();
+  const record = await db.get(CODE_STORE, id);
+  if (!record) {
+    return false;
+  }
+
+  const versions = normalizeCodeRecord(record);
+  if (!versions.current || !versions.previous) {
+    return false;
+  }
+
+  const next: PluginCodeRecord = {
+    code: versions.previous.code,
+    updatedAt: Date.now(),
+    current: versions.previous,
+    previous: versions.current
+  };
+
+  await db.put(CODE_STORE, next, id);
+  return true;
 }
 
 export async function clearPluginCodeCache(): Promise<number> {

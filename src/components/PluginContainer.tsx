@@ -9,6 +9,7 @@ interface PluginContainerProps {
   pluginId: string;
   sourceUrl: string;
   styleMode?: 'shadow' | 'legacy';
+  preferStoredCode?: boolean;
   mode?: 'embedded' | 'fullpage';
   onReady?: (plugin: IPlugin) => void;
 }
@@ -65,6 +66,7 @@ export function PluginContainer({
   pluginId,
   sourceUrl,
   styleMode = 'shadow',
+  preferStoredCode = false,
   mode = 'embedded',
   onReady
 }: PluginContainerProps) {
@@ -75,6 +77,7 @@ export function PluginContainer({
 
   const [status, setStatus] = useState<'loading' | 'ready' | 'error'>('loading');
   const [errorMessage, setErrorMessage] = useState('');
+  const [notice, setNotice] = useState('');
 
   useEffect(() => {
     onReadyRef.current = onReady;
@@ -86,6 +89,7 @@ export function PluginContainer({
 
     setStatus('loading');
     setErrorMessage('');
+    setNotice('');
 
     const removedStylesBeforeMount = removePluginStylesheets(pluginId);
 
@@ -100,7 +104,12 @@ export function PluginContainer({
     void (async () => {
       try {
         const plugin = await installAndLoadPlugin(sourceUrl, pluginId, controller.signal, {
-          styleMode
+          styleMode,
+          preferStoredCode,
+          onRollback: ({ previousFetchedAt }) => {
+            const when = new Date(previousFetchedAt).toLocaleString('zh-HK');
+            setNotice(`新版本載入失敗，已自動回滾到上一版（${when}）。`);
+          }
         });
         const mountPoint = mountRootRef.current;
 
@@ -243,7 +252,7 @@ export function PluginContainer({
         });
       }
     };
-  }, [pluginId, sourceUrl, styleMode]);
+  }, [pluginId, sourceUrl, styleMode, preferStoredCode]);
 
   return (
     <section className={`plugin-shell ${mode === 'fullpage' ? 'plugin-shell-fullpage' : ''}`} aria-live="polite">
@@ -259,6 +268,12 @@ export function PluginContainer({
           <h3>Plugin failed to load</h3>
           <p>{errorMessage}</p>
         </div>
+      )}
+
+      {notice && (
+        <p className="plugin-rollback-notice" role="status">
+          {notice}
+        </p>
       )}
 
       <div

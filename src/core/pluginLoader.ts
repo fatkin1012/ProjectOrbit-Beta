@@ -1,5 +1,9 @@
 import type { IAppContext, IPlugin, IPluginStyles } from '@toolbox/sdk';
-import { getPluginCode, savePluginCode } from './storageManager';
+import {
+  getPluginCode,
+  getPluginCodeVersions,
+  savePluginCode
+} from './storageManager';
 
 const LOADER_LOG_PREFIX = '[PluginLoader:debug]';
 
@@ -765,6 +769,11 @@ function buildPluginCacheKey(pluginId: string, normalizedUrl: string): string {
   return `${pluginId}::${normalizedUrl}`;
 }
 
+/** Public helper so the host can inspect/rollback a plugin's stored code. */
+export function pluginCodeCacheKey(pluginId: string, url: string): string {
+  return buildPluginCacheKey(pluginId, normalizePluginSourceUrl(url));
+}
+
 type BundleProfile = 'kanban-modern' | 'task-board-legacy' | 'unknown';
 
 export function normalizePluginSourceUrl(inputUrl: string): string {
@@ -828,7 +837,13 @@ export async function installAndLoadPlugin(
   url: string,
   pluginId: string,
   signal?: AbortSignal,
-  options?: { styleMode?: 'shadow' | 'legacy' }
+  options?: {
+    styleMode?: 'shadow' | 'legacy';
+    /** Load the stored code copy instead of fetching (used after a rollback). */
+    preferStoredCode?: boolean;
+    /** Called when the freshly fetched code failed to load and we fell back. */
+    onRollback?: (info: { previousFetchedAt: number }) => void;
+  }
 ): Promise<IPlugin> {
   const normalizedUrl = normalizePluginSourceUrl(url);
   const cacheKey = buildPluginCacheKey(pluginId, normalizedUrl);
@@ -849,6 +864,21 @@ export async function installAndLoadPlugin(
   const styleMode = options?.styleMode ?? 'shadow';
 
   debugLog('installAndLoadPlugin start', { pluginId, url, normalizedUrl });
+
+  if (options?.preferStoredCode) {
+    const storedCode = await getPluginCode(cacheKey);
+    if (!storedCode) {
+      throw new Error('No stored plugin code is available for this plugin.');
+    }
+
+    const storedExports = await importFromCode(storedCode);
+    const storedPlugin = normalizePlugin(resolvePluginExport(storedExports), pluginId);
+    if (!storedPlugin) {
+      throw new Error('Stored plugin code does not match the IPlugin contract.');
+    }
+
+    return createSandboxedPlugin(storedPlugin, normalizedUrl, styleMode);
+  }
 
   try {
     const fetchCandidates = getPreferredFetchCandidates(normalizedUrl);
@@ -924,9 +954,6 @@ export async function installAndLoadPlugin(
           'If you expect the full kanban UI, the remote dist/plugin.js is likely outdated and should be rebuilt/published.'
       );
     }
-
-    await savePluginCode(cacheKey, jsCode);
-    debugLog('plugin source cached to storage', { pluginId, cacheKey, chars: jsCode.length });
 
     const containsInvalidLegacySelector = /#plugin-1\.0\.0/.test(jsCode);
     const containsDavinciSelector = /#plugin-davinci/.test(jsCode);
@@ -1009,12 +1036,41 @@ export async function installAndLoadPlugin(
     }
 
     if (!moduleExports) {
-      throw new Error(
+      const importFailure = new Error(
         `Plugin import failed across blob, URL, and CDN fallbacks. ` +
           `blob error: ${toErrorMessage(blobImportError)}; ` +
           `URL error: ${toErrorMessage(urlImportError ?? rawImportError)}; ` +
           `CDN error: ${toErrorMessage(cdnImportError)}`
       );
+
+      const versions = await getPluginCodeVersions(cacheKey);
+      const fallbackCandidates = [versions.previous, versions.current].filter(
+        (version): version is NonNullable<typeof version> => Boolean(version)
+      );
+
+      for (const candidate of fallbackCandidates) {
+        try {
+          moduleExports = await importFromCode(candidate.code);
+          debugLog('rolled back to stored plugin code', {
+            pluginId,
+            fetchedAt: candidate.fetchedAt
+          });
+          options?.onRollback?.({ previousFetchedAt: candidate.fetchedAt });
+          break;
+        } catch (previousError) {
+          debugLog('stored plugin code candidate failed to load', {
+            pluginId,
+            error: toErrorMessage(previousError)
+          });
+        }
+      }
+
+      if (!moduleExports) {
+        throw importFailure;
+      }
+    } else {
+      await savePluginCode(cacheKey, jsCode);
+      debugLog('plugin source cached to storage', { pluginId, cacheKey, chars: jsCode.length });
     }
 
   } catch (fetchError) {
