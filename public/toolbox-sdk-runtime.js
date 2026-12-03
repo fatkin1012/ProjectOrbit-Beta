@@ -3,5 +3,5 @@ export function getHostGlobal() {
 }
 
 export function getHostVersion() {
-  return '0.1.0';
+  return '0.4.0';
 }
