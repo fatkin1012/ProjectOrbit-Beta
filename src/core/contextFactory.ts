@@ -3,10 +3,12 @@ import type {
   IEventBus,
   IPluginStyles,
   IStorageProxy,
-  PluginEventEnvelope
+  PluginEventEnvelope,
+  PluginEventMeta,
+  PluginRequestOptions
 } from '@toolbox/sdk';
 import { isGrantActive, type PluginGrant } from './grants';
-import { sharedEventBus, type EventBus } from './eventBus';
+import { matchesEventGlob, sharedEventBus, type EventBus } from './eventBus';
 import { createStorageProxy } from './storageManager';
 
 interface ScopedEventBus {
@@ -48,13 +50,34 @@ function createDefaultStyles(): TrackedStyles {
  * Wrap the shared bus so every handler registered through this plugin's context
  * can be removed in one call. Unsubscribes made with `off` are also untracked.
  */
-function createScopedEventBus(source: EventBus, pluginId: string): ScopedEventBus {
-  const registrations: Array<{ eventName: string; handler: (payload: unknown) => void }> = [];
+interface EventPermissions {
+  emit: string[];
+  on: string[];
+}
+
+function createScopedEventBus(
+  source: EventBus,
+  pluginId: string,
+  permissions: EventPermissions
+): ScopedEventBus {
+  const registrations: Array<{
+    eventName: string;
+    handler: (payload: unknown, meta: PluginEventMeta) => void;
+  }> = [];
   let disposed = false;
+
+  const canEmit = (eventName: string): boolean =>
+    permissions.emit.some((pattern) => matchesEventGlob(pattern, eventName));
+  const canOn = (eventName: string): boolean =>
+    permissions.on.some((pattern) => matchesEventGlob(pattern, eventName));
 
   const bus: IEventBus = {
     emit<T = unknown>(eventName: string, payload: T): void {
       if (disposed) {
+        return;
+      }
+      if (!canEmit(eventName)) {
+        source.recordForbidden(pluginId, eventName, 'emit');
         return;
       }
       source.emitFromPlugin(pluginId, eventName, payload);
@@ -63,14 +86,25 @@ function createScopedEventBus(source: EventBus, pluginId: string): ScopedEventBu
       if (disposed) {
         return;
       }
+      if (!canEmit(envelope.eventName)) {
+        source.recordForbidden(pluginId, envelope.eventName, 'emit');
+        return;
+      }
       source.emitEventFromPlugin(pluginId, envelope);
     },
-    on<T = unknown>(eventName: string, handler: (payload: T) => void): void {
+    on<T = unknown>(
+      eventName: string,
+      handler: (payload: T, meta: PluginEventMeta) => void
+    ): void {
       if (disposed) {
         return;
       }
+      if (!canOn(eventName)) {
+        source.recordForbidden(pluginId, eventName, 'on');
+        return;
+      }
 
-      const wrapped = handler as (payload: unknown) => void;
+      const wrapped = handler as unknown as (payload: unknown, meta: PluginEventMeta) => void;
       registrations.push({ eventName, handler: wrapped });
       source.onAs(eventName, wrapped, pluginId);
     },
@@ -83,6 +117,20 @@ function createScopedEventBus(source: EventBus, pluginId: string): ScopedEventBu
       if (index >= 0) {
         registrations.splice(index, 1);
       }
+    },
+    request<TResult = unknown>(
+      eventName: string,
+      payload: unknown,
+      options?: PluginRequestOptions
+    ): Promise<TResult> {
+      if (disposed) {
+        return Promise.reject(new Error('Context disposed.'));
+      }
+      if (!canEmit(eventName)) {
+        source.recordForbidden(pluginId, eventName, 'emit');
+        return Promise.reject(new Error(`Event "${eventName}" emit not granted.`));
+      }
+      return source.requestFromPlugin<TResult>(pluginId, eventName, payload, options);
     }
   };
 
@@ -91,9 +139,10 @@ function createScopedEventBus(source: EventBus, pluginId: string): ScopedEventBu
     dispose(): void {
       disposed = true;
       for (const entry of registrations) {
-        source.off(entry.eventName, entry.handler);
+        source.off(entry.eventName, entry.handler as unknown as (payload: unknown) => void);
       }
       registrations.length = 0;
+      source.cancelRequestsForPlugin(pluginId, 'Context disposed.');
     }
   };
 }
@@ -123,11 +172,21 @@ function createDeniedEventBus(): IEventBus {
     emitEvent<T = unknown>(_envelope: PluginEventEnvelope<T>): void {
       // Dropped: no event permission.
     },
-    on<T = unknown>(_eventName: string, _handler: (payload: T) => void): void {
+    on<T = unknown>(
+      _eventName: string,
+      _handler: (payload: T, meta: PluginEventMeta) => void
+    ): void {
       // Dropped: no event permission.
     },
     off<T = unknown>(_eventName: string, _handler: (payload: T) => void): void {
       // Nothing registered.
+    },
+    request<TResult = unknown>(
+      _eventName: string,
+      _payload: unknown,
+      _options?: PluginRequestOptions
+    ): Promise<TResult> {
+      return Promise.reject(new Error('Event bus is not granted for this plugin.'));
     }
   };
 }
@@ -151,7 +210,10 @@ export function createAppContext(pluginId: string, grant?: PluginGrant | null): 
   );
 
   const scopedBus: ScopedEventBus = eventsAllowed
-    ? createScopedEventBus(sharedEventBus, pluginId)
+    ? createScopedEventBus(sharedEventBus, pluginId, {
+        emit: active?.permissions?.events?.emit ?? [],
+        on: active?.permissions?.events?.on ?? []
+      })
     : { bus: createDeniedEventBus(), dispose: () => undefined };
   const trackedStyles = createDefaultStyles();
 

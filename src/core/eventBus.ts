@@ -1,6 +1,11 @@
-import type { IEventBus, PluginEventEnvelope } from '@toolbox/sdk';
+import type {
+  IEventBus,
+  PluginEventEnvelope,
+  PluginEventMeta,
+  PluginRequestOptions
+} from '@toolbox/sdk';
 
-type Handler = (payload: unknown) => void;
+type Handler = (payload: unknown, meta: PluginEventMeta) => void;
 
 interface Listener {
   handler: Handler;
@@ -19,6 +24,7 @@ export interface EventAuditRecord {
     | 'dropped:expired'
     | 'dropped:duplicate'
     | 'dropped:spoofed'
+    | 'dropped:forbidden'
     | 'dropped:size';
   detail?: string;
 }
@@ -34,7 +40,25 @@ export const EVENT_NAME_PATTERN =
 export const DEFAULT_TTL_MS = 30_000;
 export const DEDUPE_WINDOW_MS = 60_000;
 export const MAX_PAYLOAD_BYTES = 32 * 1024;
+export const DEFAULT_REQUEST_TIMEOUT_MS = 10_000;
 const AUDIT_MAX = 200;
+
+interface PendingRequest {
+  pluginId: string;
+  requestName: string;
+  resolve: (payload: unknown) => void;
+  reject: (error: Error) => void;
+  timer: ReturnType<typeof setTimeout>;
+}
+
+/**
+ * Glob match for `events.emit` / `events.on` permission patterns. Only `*` is
+ * special (matches any run of characters); everything else is literal.
+ */
+export function matchesEventGlob(pattern: string, eventName: string): boolean {
+  const escaped = pattern.replace(/[.+^${}()|[\]\\?]/g, '\\$&').replace(/\*/g, '.*');
+  return new RegExp(`^${escaped}$`).test(eventName);
+}
 
 function generateEventId(): string {
   const cryptoObj = globalThis.crypto as Crypto | undefined;
@@ -51,6 +75,17 @@ function payloadByteSize(payload: unknown): number {
   } catch {
     return Number.POSITIVE_INFINITY;
   }
+}
+
+function extractErrorMessage(payload: unknown): string {
+  if (payload && typeof payload === 'object' && 'message' in payload) {
+    const message = (payload as { message?: unknown }).message;
+    if (typeof message === 'string' && message.trim()) {
+      return message;
+    }
+  }
+
+  return 'Request failed.';
 }
 
 export function validateEventEnvelope(raw: unknown): EnvelopeValidationResult {
@@ -117,6 +152,7 @@ export class EventBus implements IEventBus {
   private listeners = new Map<string, Set<Listener>>();
   private dedupe = new Map<string, number>();
   private audit: EventAuditRecord[] = [];
+  private pending = new Map<string, PendingRequest>();
 
   emit<T = unknown>(eventName: string, payload: T): void {
     this.publish({
@@ -133,8 +169,19 @@ export class EventBus implements IEventBus {
     this.publish(envelope as unknown);
   }
 
-  on<T = unknown>(eventName: string, handler: (payload: T) => void): void {
-    this.onAs(eventName, handler as Handler, undefined);
+  request<TResult = unknown>(
+    eventName: string,
+    payload: unknown,
+    options?: PluginRequestOptions
+  ): Promise<TResult> {
+    return this.requestFromPlugin<TResult>('host', eventName, payload, options);
+  }
+
+  on<T = unknown>(
+    eventName: string,
+    handler: (payload: T, meta: PluginEventMeta) => void
+  ): void {
+    this.onAs(eventName, handler as unknown as Handler, undefined);
   }
 
   /**
@@ -212,6 +259,100 @@ export class EventBus implements IEventBus {
     this.route(result.envelope);
   }
 
+  /**
+   * Sends a request envelope and waits for a correlated result/error. The
+   * pending entry is rejected on timeout or when cancelRequestsForPlugin runs
+   * (plugin unmount / context dispose).
+   */
+  requestFromPlugin<TResult = unknown>(
+    pluginId: string,
+    eventName: string,
+    payload: unknown,
+    options?: PluginRequestOptions
+  ): Promise<TResult> {
+    const correlationId = generateEventId();
+    const timeoutMs = options?.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
+
+    const envelope: PluginEventEnvelope<unknown> = {
+      specVersion: '1.0',
+      eventId: generateEventId(),
+      eventName,
+      sourcePluginId: pluginId,
+      targetPluginId: options?.targetPluginId,
+      correlationId,
+      timestamp: Date.now(),
+      payload
+    };
+
+    const validation = validateEventEnvelope(envelope);
+    if (!validation.ok) {
+      this.recordAudit({
+        at: Date.now(),
+        eventName,
+        sourcePluginId: pluginId,
+        size: 0,
+        outcome: 'dropped:invalid',
+        detail: validation.errors.join('；')
+      });
+      return Promise.reject(new Error(`Invalid request envelope: ${validation.errors.join('；')}`));
+    }
+
+    return new Promise<TResult>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(correlationId);
+        this.recordAudit({
+          at: Date.now(),
+          eventName,
+          sourcePluginId: pluginId,
+          size: payloadByteSize(payload),
+          outcome: 'dropped:expired',
+          detail: `request timed out after ${timeoutMs}ms`
+        });
+        reject(new Error(`Request "${eventName}" timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+
+      this.pending.set(correlationId, {
+        pluginId,
+        requestName: eventName,
+        resolve: resolve as (value: unknown) => void,
+        reject,
+        timer
+      });
+
+      this.route(envelope);
+    });
+  }
+
+  /** Reject every outstanding request owned by a plugin. */
+  cancelRequestsForPlugin(pluginId: string, reason: string): number {
+    let cancelled = 0;
+
+    for (const [correlationId, request] of this.pending) {
+      if (request.pluginId !== pluginId) {
+        continue;
+      }
+
+      clearTimeout(request.timer);
+      this.pending.delete(correlationId);
+      request.reject(new Error(reason));
+      cancelled += 1;
+    }
+
+    return cancelled;
+  }
+
+  /** Record that a plugin attempted an event it is not allowed to use. */
+  recordForbidden(pluginId: string, eventName: string, direction: 'emit' | 'on'): void {
+    this.recordAudit({
+      at: Date.now(),
+      eventName,
+      sourcePluginId: pluginId,
+      size: 0,
+      outcome: 'dropped:forbidden',
+      detail: `${direction} not granted`
+    });
+  }
+
   private publish(raw: unknown): void {
     const result = validateEventEnvelope(raw);
     if (!result.ok || !result.envelope) {
@@ -275,6 +416,31 @@ export class EventBus implements IEventBus {
     this.dedupe.set(dedupeKey, now + DEDUPE_WINDOW_MS);
     this.pruneDedupe(now);
 
+    // Resolve any outstanding request before normal listener delivery so the
+    // requester's promise settles even if nobody subscribes to result events.
+    if (envelope.correlationId) {
+      const pendingRequest = this.pending.get(envelope.correlationId);
+      if (pendingRequest) {
+        if (envelope.eventName.endsWith('.result')) {
+          clearTimeout(pendingRequest.timer);
+          this.pending.delete(envelope.correlationId);
+          pendingRequest.resolve(envelope.payload);
+        } else if (envelope.eventName.endsWith('.error')) {
+          clearTimeout(pendingRequest.timer);
+          this.pending.delete(envelope.correlationId);
+          pendingRequest.reject(new Error(extractErrorMessage(envelope.payload)));
+        }
+      }
+    }
+
+    const meta: PluginEventMeta = {
+      eventId: envelope.eventId,
+      eventName: envelope.eventName,
+      sourcePluginId: envelope.sourcePluginId,
+      correlationId: envelope.correlationId,
+      timestamp: envelope.timestamp
+    };
+
     const bucket = this.listeners.get(envelope.eventName);
     let delivered = 0;
 
@@ -285,7 +451,7 @@ export class EventBus implements IEventBus {
         }
 
         try {
-          listener.handler(envelope.payload);
+          listener.handler(envelope.payload, meta);
           delivered += 1;
         } catch (error) {
           console.error(`[EventBus] Handler for "${envelope.eventName}" failed`, error);
