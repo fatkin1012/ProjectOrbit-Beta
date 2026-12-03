@@ -1,6 +1,6 @@
 import 'fake-indexeddb/auto';
 import { describe, expect, it, vi } from 'vitest';
-import { createAppContext } from '../src/core/contextFactory';
+import { createAppContext, setContextVisibility } from '../src/core/contextFactory';
 import { LEGACY_FULL_PERMISSIONS, resolveManifestPermissions } from '../src/core/grants';
 import type { PluginManifest } from '../src/core/manifest';
 
@@ -79,5 +79,23 @@ describe('createAppContext grant enforcement', () => {
     context.eventBus.on('orbit.legacy.event.final', handler);
     context.eventBus.emit('orbit.legacy.event.final', {});
     expect(handler).toHaveBeenCalledTimes(1);
+  });
+
+  it('reports visibility and notifies subscribers', () => {
+    const context = createAppContext(manifest.id, activeGrant());
+    const listener = vi.fn();
+
+    expect(context.isVisible()).toBe(true);
+    const unsubscribe = context.onVisibilityChange(listener);
+
+    setContextVisibility(context, false);
+    expect(context.isVisible()).toBe(false);
+    expect(listener).toHaveBeenCalledWith(false);
+
+    unsubscribe();
+    setContextVisibility(context, true);
+    expect(listener).toHaveBeenCalledTimes(1);
+
+    context.dispose();
   });
 });

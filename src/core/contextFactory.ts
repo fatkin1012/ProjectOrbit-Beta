@@ -226,6 +226,12 @@ export function createAppContext(pluginId: string, grant?: PluginGrant | null): 
   const extraDisposers = new Set<() => void>();
   let disposed = false;
 
+  const visibility = {
+    visible: true,
+    listeners: new Set<(visible: boolean) => void>()
+  };
+  visibilityChannels.set(pluginId, visibility);
+
   const context: IAppContext = {
     storage: storageAllowed ? createStorageProxy(pluginId) : createDeniedStorageProxy(pluginId),
     eventBus: scopedBus.bus,
@@ -237,6 +243,22 @@ export function createAppContext(pluginId: string, grant?: PluginGrant | null): 
       grant: active
         ? { grantedAt: active.grantedAt, legacy: active.legacy, permissions: active.permissions }
         : null
+    },
+    isVisible(): boolean {
+      return visibility.visible;
+    },
+    onVisibilityChange(listener: (visible: boolean) => void): () => void {
+      visibility.listeners.add(listener);
+      return () => {
+        visibility.listeners.delete(listener);
+      };
+    },
+    requestAttention(): void {
+      try {
+        window.dispatchEvent(new CustomEvent('orbit:attention', { detail: { pluginId } }));
+      } catch {
+        // ignore: attention is best-effort
+      }
     },
     dispose(): void {
       if (disposed) {
@@ -252,6 +274,8 @@ export function createAppContext(pluginId: string, grant?: PluginGrant | null): 
         }
       }
       extraDisposers.clear();
+      visibility.listeners.clear();
+      visibilityChannels.delete(pluginId);
 
       scopedBus.dispose();
       trackedStyles.dispose();
@@ -264,6 +288,39 @@ export function createAppContext(pluginId: string, grant?: PluginGrant | null): 
 }
 
 const disposables = new WeakMap<IAppContext, Set<() => void>>();
+
+interface VisibilityChannel {
+  visible: boolean;
+  listeners: Set<(visible: boolean) => void>;
+}
+
+const visibilityChannels = new Map<string, VisibilityChannel>();
+
+/**
+ * Host-only: update a plugin's visibility and notify its subscribers. The
+ * plugin id is enough because one pane per plugin is mounted at a time.
+ */
+export function setContextVisibility(context: IAppContext, visible: boolean): void {
+  const pluginId = (context.initialConfig as { pluginId?: unknown })?.pluginId;
+  if (typeof pluginId !== 'string') {
+    return;
+  }
+
+  const channel = visibilityChannels.get(pluginId);
+  if (!channel || channel.visible === visible) {
+    return;
+  }
+
+  channel.visible = visible;
+  for (const listener of channel.listeners) {
+    try {
+      listener(visible);
+    } catch (error) {
+      console.error('[Context] visibility listener failed', error);
+    }
+  }
+}
+
 
 /**
  * Register a cleanup hook tied to a context's lifetime. Internal helper for

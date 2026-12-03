@@ -102,6 +102,12 @@ export interface IAppContext {
   styles: IPluginStyles;
   theme: 'light' | 'dark' | 'system';
   initialConfig: Record<string, unknown>;
+  /** Whether this plugin's pane is currently visible to the user. */
+  isVisible(): boolean;
+  /** Subscribe to visibility changes; returns an unsubscribe function. */
+  onVisibilityChange(listener: (visible: boolean) => void): () => void;
+  /** Ask the host to draw attention to this plugin's tab. */
+  requestAttention(): void;
   /**
    * Release everything the host created for this plugin (event handlers,
    * pending requests, injected styles). Calling it more than once is safe.
