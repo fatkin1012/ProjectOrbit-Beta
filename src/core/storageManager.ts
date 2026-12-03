@@ -1,5 +1,6 @@
 import { openDB, type DBSchema, type IDBPDatabase } from 'idb';
 import type { IDataEnvelope, IStorageProxy } from '@toolbox/sdk';
+import type { PluginPermissions } from './manifest';
 
 interface ToolboxDBSchema extends DBSchema {
   kv: {
@@ -12,6 +13,10 @@ interface ToolboxDBSchema extends DBSchema {
       code: string;
       updatedAt: number;
     };
+  };
+  grants: {
+    key: string;
+    value: PluginGrantRecord;
   };
 }
 
@@ -42,11 +47,21 @@ export interface StorageAuditRecord {
 }
 
 const DB_NAME = 'toolbox-host-db';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const KV_STORE = 'kv';
 const CODE_STORE = 'pluginCode';
+const GRANTS_STORE = 'grants';
 const STORAGE_AUDIT_LOG_KEY = 'orbit-hub.storage-audit';
 const STORAGE_AUDIT_MAX = 200;
+
+export interface PluginGrantRecord {
+  pluginId: string;
+  url: string;
+  grantedAt: number;
+  legacy: boolean;
+  permissions: PluginPermissions;
+  revokedAt?: number;
+}
 
 let dbPromise: Promise<IDBPDatabase<ToolboxDBSchema>> | null = null;
 let dbInitialized = false;
@@ -61,6 +76,10 @@ function getDb() {
 
         if (!db.objectStoreNames.contains(CODE_STORE)) {
           db.createObjectStore(CODE_STORE);
+        }
+
+        if (!db.objectStoreNames.contains(GRANTS_STORE)) {
+          db.createObjectStore(GRANTS_STORE);
         }
       }
     });
@@ -447,6 +466,55 @@ export async function clearPluginCodeCache(): Promise<number> {
   }
 
   const tx = db.transaction(CODE_STORE, 'readwrite');
+  for (const key of keys) {
+    await tx.store.delete(key);
+  }
+
+  await tx.done;
+  return keys.length;
+}
+
+export async function getPluginGrantRecord(pluginId: string): Promise<PluginGrantRecord | null> {
+  if (!pluginId.trim()) {
+    throw new Error('Plugin id cannot be empty.');
+  }
+
+  const db = await getDb();
+  return (await db.get(GRANTS_STORE, pluginId)) ?? null;
+}
+
+export async function putPluginGrantRecord(record: PluginGrantRecord): Promise<void> {
+  if (!record.pluginId.trim()) {
+    throw new Error('Plugin id cannot be empty.');
+  }
+
+  const db = await getDb();
+  await db.put(GRANTS_STORE, record, record.pluginId);
+}
+
+export async function deletePluginGrantRecord(pluginId: string): Promise<void> {
+  if (!pluginId.trim()) {
+    throw new Error('Plugin id cannot be empty.');
+  }
+
+  const db = await getDb();
+  await db.delete(GRANTS_STORE, pluginId);
+}
+
+export async function listPluginGrantRecords(): Promise<PluginGrantRecord[]> {
+  const db = await getDb();
+  return await db.getAll(GRANTS_STORE);
+}
+
+export async function clearPluginGrantRecords(): Promise<number> {
+  const db = await getDb();
+  const keys = await db.getAllKeys(GRANTS_STORE);
+
+  if (keys.length === 0) {
+    return 0;
+  }
+
+  const tx = db.transaction(GRANTS_STORE, 'readwrite');
   for (const key of keys) {
     await tx.store.delete(key);
   }

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import type { IPlugin } from '@toolbox/sdk';
 import { createAppContext } from '../core/contextFactory';
+import { getGrant } from '../core/grants';
 import { installAndLoadPlugin } from '../core/pluginLoader';
 import { ensureStorageReady } from '../core/storageManager';
 
@@ -126,7 +127,15 @@ export function PluginContainer({
           storageReady
         });
 
-        const context = createAppContext(pluginId);
+        const grant = await getGrant(pluginId);
+        console.info(`${CONTAINER_LOG_PREFIX} grant lookup`, {
+          pluginId,
+          hasGrant: Boolean(grant),
+          revoked: Boolean(grant?.revokedAt),
+          storage: grant?.permissions?.storage ?? false
+        });
+
+        const context = createAppContext(pluginId, grant);
         const mountResult = plugin.mount(mountPoint, context);
 
         activePluginRef.current = plugin;

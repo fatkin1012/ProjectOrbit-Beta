@@ -8,6 +8,17 @@ import {
   satisfiesMinHost,
   type PluginManifest
 } from './core/manifest';
+import {
+  checkPluginIdConflict,
+  deleteGrant,
+  ensureGrantForInstalled,
+  isGrantActive,
+  listGrants,
+  resolveManifestPermissions,
+  revokeGrant,
+  saveGrant,
+  type PluginGrant
+} from './core/grants';
 import { installAndLoadPlugin, normalizePluginSourceUrl } from './core/pluginLoader';
 import { HOST_VERSION } from './core/version';
 import {
@@ -176,6 +187,34 @@ function formatLastActive(timestamp: number): string {
   }).format(new Date(timestamp));
 }
 
+function formatGrantSummary(grant: PluginGrant | undefined): string {
+  if (!grant) {
+    return 'No grant record';
+  }
+
+  if (!isGrantActive(grant)) {
+    return '授權已撤銷 · storage / events 已封鎖';
+  }
+
+  const parts: string[] = [grant.permissions.storage ? 'storage' : 'no storage'];
+  const emit = grant.permissions.events?.emit ?? [];
+  const on = grant.permissions.events?.on ?? [];
+  if (emit.length > 0 || on.length > 0) {
+    parts.push(`events (${emit.length} emit / ${on.length} on)`);
+  }
+
+  const network = grant.permissions.network ?? [];
+  if (network.length > 0) {
+    parts.push(`network: ${network.join(', ')}`);
+  }
+
+  if (grant.legacy) {
+    parts.push('legacy full access');
+  }
+
+  return parts.join(' · ');
+}
+
 function toRawGithubFromJsDelivr(url: string): string | null {
   const jsDelivrMatch = url.match(/^https:\/\/cdn\.jsdelivr\.net\/gh\/([^/]+)\/([^@/]+)@([^/]+)\/(.+)$/i);
   if (!jsDelivrMatch) {
@@ -224,6 +263,7 @@ export default function App() {
   );
   const [installedPlugins, setInstalledPlugins] = useState<InstalledPlugin[]>([]);
   const [isInstalledPluginsHydrated, setIsInstalledPluginsHydrated] = useState(false);
+  const [grants, setGrants] = useState<PluginGrant[]>([]);
   const [validationError, setValidationError] = useState('');
   const [isInstalling, setIsInstalling] = useState(false);
   const [pendingInstall, setPendingInstall] = useState<{
@@ -237,9 +277,18 @@ export default function App() {
   const [isImportingBackup, setIsImportingBackup] = useState(false);
   const [auditRecords, setAuditRecords] = useState<StorageAuditRecord[]>([]);
   const [updatingPluginId, setUpdatingPluginId] = useState<string | null>(null);
+  const [revokingPluginId, setRevokingPluginId] = useState<string | null>(null);
   const [editingPluginId, setEditingPluginId] = useState<string | null>(null);
   const [editingPluginNameDraft, setEditingPluginNameDraft] = useState('');
   const importBackupInputRef = useRef<HTMLInputElement | null>(null);
+
+  const grantsById = useMemo(() => {
+    const map = new Map<string, PluginGrant>();
+    for (const grant of grants) {
+      map.set(grant.pluginId, grant);
+    }
+    return map;
+  }, [grants]);
 
   const activeInstalledPlugin = useMemo(() => {
     const pluginIdFromPane = toPluginIdFromPane(activePane);
@@ -285,6 +334,19 @@ export default function App() {
 
       setInstalledPlugins(nextPlugins);
       setIsInstalledPluginsHydrated(true);
+
+      // Backfill grants for plugins installed before grants existed (all legacy).
+      try {
+        await Promise.all(
+          nextPlugins.map((plugin) => ensureGrantForInstalled(plugin.id, plugin.url, true))
+        );
+      } catch (error) {
+        console.warn('[Orbit Hub] Failed to backfill plugin grants.', error);
+      }
+
+      if (!isCancelled) {
+        await refreshGrants();
+      }
     })();
 
     return () => {
@@ -328,6 +390,40 @@ export default function App() {
       window.removeEventListener('keydown', onKeyDown);
     };
   }, []);
+
+  async function refreshGrants(): Promise<void> {
+    try {
+      setGrants(await listGrants());
+    } catch (error) {
+      console.warn('[Orbit Hub] Failed to load plugin grants.', error);
+    }
+  }
+
+  async function handleRevokeGrant(plugin: InstalledPlugin): Promise<void> {
+    const confirmed = window.confirm(
+      `撤銷「${plugin.name}」(${plugin.id}) 的授權？撤銷後此插件將無法存取 storage 或 events。`
+    );
+    if (!confirmed) {
+      return;
+    }
+
+    setRevokingPluginId(plugin.id);
+
+    try {
+      await revokeGrant(plugin.id);
+      await refreshGrants();
+
+      if (toPluginIdFromPane(activePane) === plugin.id) {
+        setActivePane('workspace');
+      }
+    } catch (error) {
+      setProbeMessage(
+        `Failed to revoke grant: ${error instanceof Error ? error.message : 'Unknown error.'}`
+      );
+    } finally {
+      setRevokingPluginId(null);
+    }
+  }
 
   async function handleRunProbe(): Promise<void> {
     const targetPluginId = activeInstalledPlugin?.id ?? installedPlugins[0]?.id ?? '';
@@ -476,7 +572,7 @@ export default function App() {
     setActivePane(pluginPaneId(targetPluginId));
   }
 
-  function removeInstalledPlugin(targetPluginId: string): void {
+  async function removeInstalledPlugin(targetPluginId: string): Promise<void> {
     const target = installedPlugins.find((plugin) => plugin.id === targetPluginId);
     if (!target) {
       return;
@@ -485,6 +581,13 @@ export default function App() {
     const confirmed = window.confirm(`Remove plugin "${target.name}" (${target.id}) from Orbit Hub?`);
     if (!confirmed) {
       return;
+    }
+
+    try {
+      await deleteGrant(targetPluginId);
+      await refreshGrants();
+    } catch (error) {
+      console.warn('[Orbit Hub] Failed to delete plugin grant.', error);
     }
 
     setInstalledPlugins((previous) => previous.filter((plugin) => plugin.id !== targetPluginId));
@@ -590,6 +693,20 @@ export default function App() {
         return;
       }
 
+      if (manifest) {
+        const conflict = checkPluginIdConflict(installedPlugins, {
+          id: manifest.id,
+          url: normalizedUrl
+        });
+
+        if (conflict.conflict) {
+          setValidationError(
+            `插件 ID「${manifest.id}」已被其他來源佔用（${conflict.existingUrl}）。如需改用此來源，請先移除舊插件。`
+          );
+          return;
+        }
+      }
+
       setPendingInstall({ url: normalizedUrl, manifest });
     } catch (error) {
       setValidationError(error instanceof Error ? error.message : 'Plugin install failed.');
@@ -616,6 +733,25 @@ export default function App() {
           `manifest id（${manifest.id}）與插件 export id（${discoveredPlugin.id}）不一致`
         );
       }
+
+      const conflict = checkPluginIdConflict(installedPlugins, {
+        id: discoveredPlugin.id,
+        url
+      });
+
+      if (conflict.conflict) {
+        throw new Error(
+          `插件 ID「${discoveredPlugin.id}」已被其他來源佔用（${conflict.existingUrl}）。如需改用此來源，請先移除舊插件。`
+        );
+      }
+
+      await saveGrant({
+        pluginId: discoveredPlugin.id,
+        url,
+        legacy: !manifest,
+        permissions: resolveManifestPermissions(manifest)
+      });
+      await refreshGrants();
 
       upsertInstalledPluginFromRuntime(discoveredPlugin, url, { forceReload: true });
     } catch (error) {
@@ -790,7 +926,11 @@ export default function App() {
 
                   {installedPlugins.length > 0 && (
                     <ul className="ops-list installed-list">
-                      {installedPlugins.map((plugin) => (
+                      {installedPlugins.map((plugin) => {
+                        const grant = grantsById.get(plugin.id);
+                        const grantActive = isGrantActive(grant);
+
+                        return (
                         <li key={`installed-pane-${plugin.id}`}>
                           <div className="installed-plugin-meta">
                             {editingPluginId === plugin.id ? (
@@ -851,6 +991,9 @@ export default function App() {
                             )}
                             <small>({plugin.id})</small>
                             <small>Last active: {formatLastActive(plugin.lastOpenedAt)}</small>
+                            <small className={`grant-summary ${grantActive ? '' : 'grant-revoked'}`}>
+                              {formatGrantSummary(grant)}
+                            </small>
                           </div>
                           <div className="installed-actions">
                             <button
@@ -868,6 +1011,16 @@ export default function App() {
                             >
                               {updatingPluginId === plugin.id ? 'Updating...' : 'Update'}
                             </button>
+                            {grantActive && (
+                              <button
+                                type="button"
+                                className="host-btn inline-revoke-btn"
+                                onClick={() => void handleRevokeGrant(plugin)}
+                                disabled={revokingPluginId === plugin.id}
+                              >
+                                {revokingPluginId === plugin.id ? 'Revoking...' : 'Revoke'}
+                              </button>
+                            )}
                             <button
                               type="button"
                               className="host-btn inline-delete-btn"
@@ -877,7 +1030,8 @@ export default function App() {
                             </button>
                           </div>
                         </li>
-                      ))}
+                        );
+                      })}
                     </ul>
                   )}
                 </section>
