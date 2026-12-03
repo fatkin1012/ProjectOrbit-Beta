@@ -37,6 +37,26 @@ class EventBus implements IEventBus {
       this.listeners.delete(eventName);
     }
   }
+
+  /**
+   * Diagnostic helper for tests and the Ops panel. Not part of the plugin SDK.
+   */
+  listenerCount(eventName?: string): number {
+    if (eventName) {
+      return this.listeners.get(eventName)?.size ?? 0;
+    }
+
+    let total = 0;
+    for (const bucket of this.listeners.values()) {
+      total += bucket.size;
+    }
+
+    return total;
+  }
 }
 
-export const sharedEventBus: IEventBus = new EventBus();
+export const sharedEventBus = new EventBus();
+
+export function getSharedEventBusListenerCount(eventName?: string): number {
+  return sharedEventBus.listenerCount(eventName);
+}
