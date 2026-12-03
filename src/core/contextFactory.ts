@@ -1,7 +1,26 @@
-import type { IAppContext, IEventBus, IStorageProxy } from '@toolbox/sdk';
+import type { IAppContext, IEventBus, IPluginStyles, IStorageProxy } from '@toolbox/sdk';
 import { isGrantActive, type PluginGrant } from './grants';
 import { sharedEventBus } from './eventBus';
 import { createStorageProxy } from './storageManager';
+
+/**
+ * Fallback styles API used when the host has not scoped the plugin to a shadow
+ * root (legacy style mode). Appending to document.head keeps the pre-v0.4
+ * behaviour, where the legacy sandbox patch redirects these styles.
+ */
+function createDefaultStyles(): IPluginStyles {
+  return {
+    attach(cssText: string): void {
+      if (!cssText.trim()) {
+        return;
+      }
+
+      const style = document.createElement('style');
+      style.textContent = cssText;
+      document.head.appendChild(style);
+    }
+  };
+}
 
 function createDeniedStorageProxy(pluginId: string): IStorageProxy {
   const deny = (): never => {
@@ -50,6 +69,7 @@ export function createAppContext(pluginId: string, grant?: PluginGrant | null): 
   return {
     storage: storageAllowed ? createStorageProxy(pluginId) : createDeniedStorageProxy(pluginId),
     eventBus: eventsAllowed ? sharedEventBus : createDeniedEventBus(),
+    styles: createDefaultStyles(),
     theme: 'system',
     initialConfig: {
       pluginId,

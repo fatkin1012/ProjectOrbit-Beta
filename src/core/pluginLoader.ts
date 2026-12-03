@@ -1,4 +1,4 @@
-import type { IPlugin } from '@toolbox/sdk';
+import type { IAppContext, IPlugin, IPluginStyles } from '@toolbox/sdk';
 import { getPluginCode, savePluginCode } from './storageManager';
 
 const LOADER_LOG_PREFIX = '[PluginLoader:debug]';
@@ -606,6 +606,149 @@ async function ensurePluginStylesInShadow(
   debugLog('no companion stylesheet could be loaded', { pluginId, moduleUrl });
 }
 
+function createShadowStylesApi(shadow: ShadowRoot, pluginId: string): IPluginStyles {
+  return {
+    attach(cssText: string): void {
+      if (!cssText.trim()) {
+        return;
+      }
+
+      const style = document.createElement('style');
+      style.dataset.orbitPluginStyle = pluginId;
+      style.textContent = cssText;
+      shadow.appendChild(style);
+    }
+  };
+}
+
+function removeSandboxWrapper(host: HTMLElement, pluginId: string): void {
+  try {
+    const wrapper =
+      (host.querySelector(
+        `.orbit-plugin-sandbox[data-orbit-plugin-id="${pluginId}"]`
+      ) as HTMLElement | null) ?? (host.querySelector('.orbit-plugin-sandbox') as HTMLElement | null);
+
+    wrapper?.remove();
+  } catch {
+    // ignore DOM removal failures
+  }
+}
+
+/**
+ * Wrap a plugin so its DOM lives in an isolated shadow root.
+ *
+ * - `shadow` (default): mount() receives the inner root inside the shadow.
+ *   No global prototype patch is installed, so styles only affect this plugin.
+ * - `legacy`: pre-v0.4 behaviour. mount() receives the host element and the
+ *   global Node.prototype patch redirects head styles into the shadow. Kept
+ *   for one release so old plugins keep working.
+ */
+export function createSandboxedPlugin(
+  plugin: IPlugin,
+  companionStyleSourceUrl: string,
+  styleMode: 'shadow' | 'legacy' = 'shadow'
+): IPlugin {
+  let mountedContainer: HTMLElement | null = null;
+
+  return {
+    ...plugin,
+    mount(host: HTMLElement, context: IAppContext): void | Promise<void> {
+      const wrapper = document.createElement('div');
+      wrapper.className = 'orbit-plugin-sandbox';
+      wrapper.dataset.orbitPluginId = plugin.id;
+
+      const shadow = wrapper.attachShadow({ mode: 'open' });
+      const root = document.createElement('div');
+      root.className = 'orbit-plugin-root';
+      shadow.appendChild(root);
+      host.appendChild(wrapper);
+
+      void ensurePluginStylesInShadow(shadow, plugin.id, companionStyleSourceUrl);
+
+      const prevPointer = wrapper.style.pointerEvents;
+      wrapper.style.pointerEvents = 'none';
+
+      const restorePointer = () => {
+        try {
+          wrapper.style.pointerEvents = prevPointer || '';
+        } catch {
+          // ignore style set errors
+        }
+      };
+
+      if (styleMode === 'legacy') {
+        // Register the host -> shadow mapping and enable the global appendChild
+        // patch so subsequent DOM/style appends are redirected into the shadow.
+        __orbitSandboxRegistry.set(host, { shadow, pluginId: plugin.id });
+        __orbitApplyAppendPatch();
+
+        // Reapply cached styles/vars from a previous mount so legacy plugins
+        // keep their look on remount.
+        try {
+          const cached = __orbitPluginStyleCache.get(plugin.id);
+          if (cached) {
+            for (const [key, value] of Object.entries(cached.vars)) {
+              wrapper.style.setProperty(key, value);
+            }
+
+            for (const fragment of cached.cssFragments) {
+              const style = document.createElement('style');
+              style.textContent = fragment;
+              shadow.appendChild(style);
+            }
+          }
+        } catch {
+          // ignore cache reapply errors
+        }
+
+        mountedContainer = host;
+
+        try {
+          const result = plugin.mount(host, context);
+          restorePointer();
+          return result;
+        } catch (error) {
+          __orbitSandboxRegistry.delete(host);
+          __orbitRemoveAppendPatch();
+          restorePointer();
+          throw error;
+        }
+      }
+
+      mountedContainer = root;
+      const scopedContext: IAppContext = {
+        ...context,
+        styles: createShadowStylesApi(shadow, plugin.id)
+      };
+
+      try {
+        const result = plugin.mount(root, scopedContext);
+        restorePointer();
+        return result;
+      } catch (error) {
+        restorePointer();
+        removeSandboxWrapper(host, plugin.id);
+        throw error;
+      }
+    },
+    async unmount(host: HTMLElement): Promise<void> {
+      const container = mountedContainer ?? host;
+      mountedContainer = null;
+
+      try {
+        await Promise.resolve(plugin.unmount(container));
+      } finally {
+        removeSandboxWrapper(host, plugin.id);
+
+        if (styleMode === 'legacy') {
+          __orbitSandboxRegistry.delete(host);
+          __orbitRemoveAppendPatch();
+        }
+      }
+    }
+  };
+}
+
 function toErrorMessage(error: unknown): string {
   if (error instanceof Error) {
     return error.message;
@@ -684,7 +827,8 @@ function detectBundleProfile(jsCode: string): BundleProfile {
 export async function installAndLoadPlugin(
   url: string,
   pluginId: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  options?: { styleMode?: 'shadow' | 'legacy' }
 ): Promise<IPlugin> {
   const normalizedUrl = normalizePluginSourceUrl(url);
   const cacheKey = buildPluginCacheKey(pluginId, normalizedUrl);
@@ -702,6 +846,7 @@ export async function installAndLoadPlugin(
   let importedFromUrl: string | null = null;
   let fetchedFromUrl: string | null = null;
   let rawImportError: unknown = null;
+  const styleMode = options?.styleMode ?? 'shadow';
 
   debugLog('installAndLoadPlugin start', { pluginId, url, normalizedUrl });
 
@@ -963,124 +1108,5 @@ export async function installAndLoadPlugin(
     name: plugin.name,
     version: plugin.version
   });
-  // Wrap plugin to isolate its DOM and styles inside a shadow root that we
-  // attach to the plugin mount point. This prevents third-party plugins from
-  // injecting global `body`, `*`, or heading styles into the host document.
-  const sandboxedPlugin = {
-    ...plugin,
-    mount(host: HTMLElement, context: unknown) {
-      // Create a wrapper and a shadow root. Append the wrapper into the host
-      // element so the plugin's internal mapping (which expects the original
-      // host element) continues to work.
-      const wrapper = document.createElement('div');
-      wrapper.className = 'orbit-plugin-sandbox';
-      wrapper.dataset.orbitPluginId = plugin.id;
-      host.appendChild(wrapper);
-
-      const shadow = wrapper.attachShadow({ mode: 'open' });
-
-      // Register the host -> shadow mapping and enable the global appendChild
-      // patch so subsequent DOM/style appends are redirected into the shadow.
-      __orbitSandboxRegistry.set(host, { shadow, pluginId: plugin.id });
-      __orbitApplyAppendPatch();
-
-      void ensurePluginStylesInShadow(shadow, plugin.id, companionStyleSourceUrl);
-
-      // If we have cached plugin styles/vars from a previous mount, reapply
-      // them into the new shadow root and onto the wrapper so the UI retains
-      // its colors on remount.
-      try {
-        const cached = __orbitPluginStyleCache.get(plugin.id);
-        if (cached) {
-          try {
-            for (const [k, v] of Object.entries(cached.vars)) {
-              wrapper.style.setProperty(k, v);
-            }
-          } catch {
-            // ignore
-          }
-
-          for (const fragment of cached.cssFragments) {
-            try {
-              const s = document.createElement('style');
-              s.textContent = fragment;
-              shadow.appendChild(s as unknown as Node);
-            } catch {
-              // ignore per-fragment failures
-            }
-          }
-        }
-      } catch (err) {
-        // ignore cache reapply errors
-      }
-
-      try {
-        // Prevent the freshly appended wrapper from intercepting pointer events
-        // while the plugin's mount code runs synchronously. This avoids a
-        // transient state where a large, empty wrapper covers host inputs.
-        const prevPointer = wrapper.style.pointerEvents;
-        try {
-          wrapper.style.pointerEvents = 'none';
-        } catch {
-          // ignore style set errors
-        }
-
-        let mountResult: unknown;
-        try {
-          mountResult = plugin.mount(host, context as any);
-        } catch (err) {
-          // On mount error, ensure we clean up the registry and patch state.
-          __orbitSandboxRegistry.delete(host);
-          __orbitRemoveAppendPatch();
-          // restore pointer-events before rethrowing (wrapper will likely be removed by caller)
-          try {
-            wrapper.style.pointerEvents = prevPointer;
-          } catch {
-            /* ignore */
-          }
-          throw err;
-        }
-
-        // Restore pointer-events immediately after mount returns (synchronous return
-        // or a Promise object). We don't wait for any mount Promise to resolve because
-        // UI often becomes interactive as soon as DOM is appended.
-        try {
-          wrapper.style.pointerEvents = prevPointer || '';
-        } catch {
-          // ignore
-        }
-
-        return mountResult as any;
-      } catch (error) {
-        // propagate
-        throw error;
-      }
-    },
-    async unmount(host: HTMLElement) {
-      try {
-        const res = plugin.unmount(host as any);
-        await Promise.resolve(res);
-      } finally {
-        // Remove the wrapper (which contains the shadow root and any styles)
-          try {
-            const wrapper = host.querySelector(`.orbit-plugin-sandbox[data-orbit-plugin-id="${plugin.id}"]`) as HTMLElement | null;
-            if (wrapper && wrapper.parentNode) {
-              wrapper.parentNode.removeChild(wrapper);
-            } else {
-              const fallback = host.querySelector('.orbit-plugin-sandbox') as HTMLElement | null;
-              if (fallback && fallback.parentNode) {
-                fallback.parentNode.removeChild(fallback);
-              }
-            }
-          } catch {
-            // ignore
-          }
-
-          __orbitSandboxRegistry.delete(host);
-          __orbitRemoveAppendPatch();
-      }
-    }
-  };
-
-  return sandboxedPlugin;
+  return createSandboxedPlugin(plugin, companionStyleSourceUrl, styleMode);
 }

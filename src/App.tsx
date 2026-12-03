@@ -38,6 +38,7 @@ interface InstalledPlugin {
   customName: boolean;
   version: string;
   url: string;
+  styleMode: 'shadow' | 'legacy';
   lastOpenedAt: number;
   revision: number;
 }
@@ -104,6 +105,11 @@ function normalizeInstalledPlugins(raw: string | null): InstalledPlugin[] {
           typeof (item as Partial<InstalledPlugin>).customName === 'boolean'
             ? (item as InstalledPlugin).customName
             : false,
+        styleMode:
+          (item as Partial<InstalledPlugin>).styleMode === 'shadow' ||
+          (item as Partial<InstalledPlugin>).styleMode === 'legacy'
+            ? ((item as InstalledPlugin).styleMode as 'shadow' | 'legacy')
+            : 'legacy',
         revision:
           typeof (item as Partial<InstalledPlugin>).revision === 'number'
             ? (item as InstalledPlugin).revision
@@ -534,7 +540,7 @@ export default function App() {
   function upsertInstalledPluginFromRuntime(
     plugin: IPlugin,
     url: string,
-    options?: { forceReload?: boolean }
+    options?: { forceReload?: boolean; styleMode?: 'shadow' | 'legacy' }
   ): void {
     setInstalledPlugins((previous) => {
       const normalizedUrl = normalizePluginSourceUrl(url);
@@ -550,6 +556,7 @@ export default function App() {
         customName: existing?.customName ?? false,
         version: plugin.version,
         url,
+        styleMode: options?.styleMode ?? existing?.styleMode ?? 'legacy',
         lastOpenedAt: now,
         revision: options?.forceReload ? now : existing?.revision ?? now
       };
@@ -753,7 +760,10 @@ export default function App() {
       });
       await refreshGrants();
 
-      upsertInstalledPluginFromRuntime(discoveredPlugin, url, { forceReload: true });
+      upsertInstalledPluginFromRuntime(discoveredPlugin, url, {
+        forceReload: true,
+        styleMode: manifest ? manifest.styleMode ?? 'shadow' : 'legacy'
+      });
     } catch (error) {
       setValidationError(error instanceof Error ? error.message : 'Plugin install failed.');
     } finally {
@@ -1180,6 +1190,7 @@ export default function App() {
                 key={`persisted-${plugin.id}-${plugin.url}-${plugin.revision}`}
                 pluginId={plugin.id}
                 sourceUrl={plugin.url}
+                styleMode={plugin.styleMode}
                 mode="fullpage"
                 onReady={(loadedPlugin) =>
                   upsertInstalledPluginFromRuntime(loadedPlugin, plugin.url)
