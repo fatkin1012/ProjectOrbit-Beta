@@ -980,42 +980,45 @@ export async function installAndLoadPlugin(
     let urlImportError: unknown = null;
     let cdnImportError: unknown = null;
 
-    debugLog('trying URL import candidates', { pluginId, importCandidates });
-
-    for (const candidate of importCandidates) {
-      try {
-        moduleExports = await importFromUrl(candidate);
-        importedFromUrl = candidate;
-        debugLog('URL import succeeded', {
-          pluginId,
-          importedFromUrl,
-          exportKeys: Object.keys(moduleExports)
-        });
-        break;
-      } catch (error) {
-        urlImportError = error;
-        rawImportError = error;
-        debugLog('URL import candidate failed', {
-          pluginId,
-          candidate,
-          error: toErrorMessage(error)
-        });
-      }
+    // Import the freshly downloaded source first. Importing from a CDN URL can
+    // silently serve a stale cached copy (e.g. jsDelivr's @main cache), which
+    // makes an update look like it was never applied.
+    try {
+      moduleExports = await importFromCode(jsCode);
+      debugLog('blob import succeeded', {
+        pluginId,
+        exportKeys: Object.keys(moduleExports)
+      });
+    } catch (error) {
+      blobImportError = error;
+      debugLog('blob import failed, falling back to URL import', {
+        pluginId,
+        error: toErrorMessage(error)
+      });
     }
 
     if (!moduleExports) {
-      try {
-        moduleExports = await importFromCode(jsCode);
-        debugLog('blob import succeeded after URL failure', {
-          pluginId,
-          exportKeys: Object.keys(moduleExports)
-        });
-      } catch (error) {
-        blobImportError = error;
-        debugLog('blob import failed after URL failure', {
-          pluginId,
-          error: toErrorMessage(error)
-        });
+      debugLog('trying URL import candidates', { pluginId, importCandidates });
+
+      for (const candidate of importCandidates) {
+        try {
+          moduleExports = await importFromUrl(candidate);
+          importedFromUrl = candidate;
+          debugLog('URL import succeeded', {
+            pluginId,
+            importedFromUrl,
+            exportKeys: Object.keys(moduleExports)
+          });
+          break;
+        } catch (error) {
+          urlImportError = error;
+          rawImportError = error;
+          debugLog('URL import candidate failed', {
+            pluginId,
+            candidate,
+            error: toErrorMessage(error)
+          });
+        }
       }
     }
 
