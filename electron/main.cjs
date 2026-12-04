@@ -1,10 +1,84 @@
 const path = require('node:path');
 const fs = require('node:fs/promises');
 const fsSync = require('node:fs');
-const { app, BrowserWindow, shell } = require('electron');
+const { app, BrowserWindow, protocol, shell } = require('electron');
 const { ipcMain } = require('electron');
 
 const INSTALLED_PLUGINS_FILE = 'installed-plugins.json';
+const APP_SCHEME = 'app';
+const APP_HOST = 'orbit';
+
+// A real, secure origin for the renderer instead of file://, so IndexedDB and
+// localStorage behave the same as on the web (file:// origins can fail with
+// "Internal error" on some Windows setups).
+protocol.registerSchemesAsPrivileged([
+  {
+    scheme: APP_SCHEME,
+    privileges: {
+      standard: true,
+      secure: true,
+      supportFetchAPI: true,
+      corsEnabled: true,
+      stream: true
+    }
+  }
+]);
+
+const MIME_TYPES = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.map': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.ico': 'image/x-icon',
+  '.woff': 'font/woff',
+  '.woff2': 'font/woff2',
+  '.ttf': 'font/ttf'
+};
+
+function registerAppProtocol() {
+  protocol.handle(APP_SCHEME, async (request) => {
+    const requestUrl = new URL(request.url);
+    if (requestUrl.host !== APP_HOST) {
+      return new Response('Not found', { status: 404 });
+    }
+
+    let pathname = decodeURIComponent(requestUrl.pathname);
+    if (!pathname || pathname === '/') {
+      pathname = '/index.html';
+    }
+
+    const root = path.join(__dirname, '..', 'dist');
+    const filePath = path.normalize(path.join(root, pathname));
+
+    // Reject path traversal outside dist/.
+    if (filePath !== root && !filePath.startsWith(root + path.sep)) {
+      return new Response('Forbidden', { status: 403 });
+    }
+
+    try {
+      const data = await fs.readFile(filePath);
+      const mimeType = MIME_TYPES[path.extname(filePath).toLowerCase()] || 'application/octet-stream';
+      return new Response(data, {
+        headers: {
+          'Content-Type': mimeType,
+          'Cache-Control': 'no-cache'
+        }
+      });
+    } catch (error) {
+      if (error && typeof error === 'object' && error.code === 'ENOENT') {
+        return new Response('Not found', { status: 404 });
+      }
+      return new Response('Internal error', { status: 500 });
+    }
+  });
+}
 
 function getInstalledPluginsFilePath() {
   return path.join(app.getPath('userData'), INSTALLED_PLUGINS_FILE);
@@ -123,11 +197,13 @@ function createWindow() {
     window.loadURL(devServerUrl);
     window.webContents.openDevTools({ mode: 'detach' });
   } else {
-    window.loadFile(path.join(__dirname, '..', 'dist', 'index.html'));
+    window.loadURL(`${APP_SCHEME}://${APP_HOST}/index.html`);
   }
 }
 
 app.whenReady().then(() => {
+  registerAppProtocol();
+
   ipcMain.handle('orbit:installedPlugins:get', async () => {
     return await readInstalledPluginsFile();
   });
