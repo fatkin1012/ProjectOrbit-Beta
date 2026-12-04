@@ -867,17 +867,27 @@ export async function installAndLoadPlugin(
 
   if (options?.preferStoredCode) {
     const storedCode = await getPluginCode(cacheKey);
-    if (!storedCode) {
-      throw new Error('No stored plugin code is available for this plugin.');
+    if (storedCode) {
+      try {
+        const storedExports = await importFromCode(storedCode);
+        const storedPlugin = normalizePlugin(resolvePluginExport(storedExports), pluginId);
+        if (storedPlugin) {
+          return createSandboxedPlugin(storedPlugin, normalizedUrl, styleMode);
+        }
+        debugLog('stored plugin code does not match the contract, falling back to fetch', {
+          pluginId,
+          cacheKey
+        });
+      } catch (error) {
+        debugLog('stored plugin code failed to load, falling back to fetch', {
+          pluginId,
+          cacheKey,
+          error: toErrorMessage(error)
+        });
+      }
+    } else {
+      debugLog('no stored plugin code, falling back to fetch', { pluginId, cacheKey });
     }
-
-    const storedExports = await importFromCode(storedCode);
-    const storedPlugin = normalizePlugin(resolvePluginExport(storedExports), pluginId);
-    if (!storedPlugin) {
-      throw new Error('Stored plugin code does not match the IPlugin contract.');
-    }
-
-    return createSandboxedPlugin(storedPlugin, normalizedUrl, styleMode);
   }
 
   try {
